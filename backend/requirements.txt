@@ -1,0 +1,6 @@
+# Runtime dependencies for the QuantPulse FastAPI backend.
+fastapi>=0.110
+pydantic>=2.0
+uvicorn>=0.29
+
+# Dev/test only: pytest

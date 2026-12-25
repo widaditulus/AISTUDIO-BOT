@@ -1,0 +1,24 @@
+{
+  "IDR": {
+    "makerBuyPct": 0.1111,
+    "makerSellPct": 0.3211,
+    "takerBuyPct": 0.2111,
+    "takerSellPct": 0.4211,
+    "ppnBuyPct": 0.0,
+    "pphSellPct": 0.21,
+    "bourseFeePct": 0.0111,
+    "makerRoundTripPct": 0.4322,
+    "takerRoundTripPct": 0.6322
+  },
+  "USDT": {
+    "makerBuyPct": 0.2622,
+    "makerSellPct": 0.2622,
+    "takerBuyPct": 0.2922,
+    "takerSellPct": 0.2922,
+    "ppnBuyPct": 0.21,
+    "pphSellPct": 0.21,
+    "bourseFeePct": 0.0222,
+    "makerRoundTripPct": 0.5244,
+    "takerRoundTripPct": 0.5844
+  }
+}

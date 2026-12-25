@@ -1,0 +1,11 @@
+{
+  "entryPrice": 1000000.0,
+  "buyCostPct": 0.2111,
+  "sellCostPct": 0.4211,
+  "slippagePct": 0.10,
+  "profitFloorPct": 0.80,
+  "weightsPct": [20, 20, 30, 30],
+  "expectedBepExact": 1006348.734521,
+  "expectedMinExitNoSlip": 1014399.524397,
+  "expectedMinExitWithSlip": 1015413.923922
+}

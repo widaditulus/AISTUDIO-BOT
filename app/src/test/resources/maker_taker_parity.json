@@ -1,0 +1,13 @@
+{
+  "entryPrice": 1000000.0,
+  "makerBuyPct": 0.1111,
+  "makerSellPct": 0.3211,
+  "takerBuyPct": 0.2111,
+  "takerSellPct": 0.4211,
+  "profitFloorPct": 0.80,
+  "slippagePct": 0.10,
+  "expectedMakerBep": 1004335.922648,
+  "expectedTakerBep": 1006348.734521,
+  "expectedMakerMinExit": 1013382.980639,
+  "expectedTakerMinExit": 1015413.923922
+}

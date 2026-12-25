@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "watcher": {
+    "ignore": [
+      "build/**",
+      "app/build/**",
+      ".gradle/**",
+      ".kotlin/**",
+      ".idea/**",
+      ".venv/**",
+      "backend/.venv/**",
+      "**/__pycache__/**"
+    ]
+  }
+}

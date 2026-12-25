@@ -1,0 +1,6 @@
+{
+  "name": "QuantPulse",
+  "description": "Multi-exchange cryptocurrency market momentum scanner and automated trading bot controller for Binance, HTX, and Indodax.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

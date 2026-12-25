@@ -1,0 +1,26 @@
+﻿.gradle/
+**/build/
+local.properties
+*.jks
+*.keystore
+.env
+
+# --- Local/runtime artifacts (backup hygiene) ---
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.kotlin/
+tmp_verify_360dp/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+*.hprof
+.env.*
+!.env.example
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
