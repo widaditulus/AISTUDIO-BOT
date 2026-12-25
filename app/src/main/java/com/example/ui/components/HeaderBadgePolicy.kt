@@ -72,6 +72,16 @@ object HeaderBadgePolicy {
     isVpsConnected = isVpsConnected,
   ).label
 
+  fun isVpsProvenConnected(
+    isInternetConnected: Boolean,
+    vpsConnectionError: String?,
+    vpsLastSyncedMillis: Long,
+    vpsTestStatus: com.example.data.local.VpsConnectionStatus,
+  ): Boolean =
+    isInternetConnected &&
+      vpsConnectionError == null &&
+      (vpsLastSyncedMillis > 0L || vpsTestStatus == com.example.data.local.VpsConnectionStatus.CONNECTED)
+
   fun connectionLabel(isOnline: Boolean, updatedWib: String): String =
     if (isOnline) "• $updatedWib" else "Offline"
 }

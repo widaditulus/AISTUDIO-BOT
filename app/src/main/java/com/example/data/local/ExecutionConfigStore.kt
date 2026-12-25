@@ -117,10 +117,10 @@ data class ExecutionEngineConfig(
 }
 
 enum class VpsConnectionStatus(val labelId: String) {
-  IDLE("SIAP"),
-  TESTING("MENGECEK..."),
-  CONNECTED("TERHUBUNG"),
-  FAILED("GAGAL"),
+  IDLE("Siap"),
+  TESTING("Menghubungkan"),
+  CONNECTED("Terhubung"),
+  FAILED("Terputus"),
 }
 
 data class VpsConnectionTestResult(

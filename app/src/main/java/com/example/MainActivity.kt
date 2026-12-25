@@ -622,6 +622,8 @@ fun QuantPulseApp(
       preferredAllocationPct = preferredAllocationPct,
       onPreferredAllocationPctChange = { preferredAllocationPct = it },
       hasActiveLiveSpotPositions = uiState.botState.openPositions.any { it.isLiveOrder },
+      vpsLastSyncedMillis = uiState.vpsLastSyncedMillis,
+      vpsConnectionError = uiState.vpsConnectionError,
     )
   }
 
@@ -925,7 +927,12 @@ private fun QuantPulseTopHeader(
           )
         }
         val isVpsEngine = uiState.executionConfig.isVpsCloud
-        val isVpsConnected = uiState.isInternetConnected && uiState.vpsConnectionError == null
+        val isVpsConnected = HeaderBadgePolicy.isVpsProvenConnected(
+          isInternetConnected = uiState.isInternetConnected,
+          vpsConnectionError = uiState.vpsConnectionError,
+          vpsLastSyncedMillis = uiState.vpsLastSyncedMillis,
+          vpsTestStatus = uiState.vpsTestResult.status,
+        )
         val engineBadge = HeaderBadgePolicy.engineBadge(
           isVpsCloud = isVpsEngine,
           isBotRunning = isBotRunning,

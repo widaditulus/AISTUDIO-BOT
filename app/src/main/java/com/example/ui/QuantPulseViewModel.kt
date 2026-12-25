@@ -487,7 +487,6 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       // Observe ExecutionConfigStore reactively so UI & repository mode switch immediately without APK restart
       launch {
         executionConfigStore.executionConfigFlow.collect { reactiveConfig ->
-          val prevMode = _uiState.value.executionConfig.executionMode
           _uiState.update { state ->
             state.copy(
               executionConfig = reactiveConfig,
@@ -501,9 +500,6 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           if (reactiveConfig.isVpsCloud) {
             BotTradingForegroundService.stop(getApplication())
             ensureVpsPollingLoopActive()
-            if (prevMode != ExecutionEngineMode.VPS_CLOUD) {
-              syncVpsStateOnce(showFeedback = false)
-            }
           } else {
             vpsPollingJob?.cancel()
             vpsPollingJob = null
@@ -1852,7 +1848,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         it.copy(
           vpsTestResult = VpsConnectionTestResult(
             status = VpsConnectionStatus.TESTING,
-            message = "Menghubungi endpoint /health VPS...",
+            message = "Menghubungkan / Bangun... (tunggu maks. ${com.example.data.network.RetrofitClient.VPS_READ_TIMEOUT_SECONDS} detik bila server Render sedang sleep)",
             checkedAtMillis = System.currentTimeMillis(),
           ),
         )
@@ -1864,15 +1860,17 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       )
       val result = hybridBotRouter.vpsRepository.testVpsConnection(testConfig)
       _uiState.update {
+        val connected = result.status == VpsConnectionStatus.CONNECTED
         it.copy(
           vpsTestResult = result,
           vpsLastLatencyMs = result.latencyMs ?: it.vpsLastLatencyMs,
-          vpsConnectionError = if (it.executionConfig.isVpsCloud && result.status == VpsConnectionStatus.CONNECTED) {
-            null
-          } else {
-            it.vpsConnectionError
+          vpsLastSyncedMillis = if (connected) result.checkedAtMillis else it.vpsLastSyncedMillis,
+          vpsConnectionError = when {
+            it.executionConfig.isVpsCloud && connected -> null
+            it.executionConfig.isVpsCloud && !connected -> result.message
+            else -> it.vpsConnectionError
           },
-          snackbarMessage = if (result.status == VpsConnectionStatus.CONNECTED) {
+          snackbarMessage = if (connected) {
             "VPS ${result.status.labelId} (${result.latencyMs ?: 0} ms)"
           } else {
             "Tes koneksi VPS ${result.status.labelId}: ${result.message}"
@@ -1910,11 +1908,12 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     if (vpsPollingJob?.isActive == true) return
     vpsPollingJob = viewModelScope.launch {
       while (isActive) {
-        delay(5_000L)
         val cfg = _uiState.value.executionConfig
         if (!cfg.isVpsCloud) break
-        if (!networkMonitor.isConnected.value) continue
-        syncVpsStateOnce(showFeedback = false)
+        if (networkMonitor.isConnected.value) {
+          syncVpsStateOnce(showFeedback = false)
+        }
+        delay(5_000L)
       }
     }
   }
@@ -1977,6 +1976,16 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             vpsConnectionError = null,
             vpsLastSyncedMillis = sync.syncedAtMillis,
             vpsLastLatencyMs = sync.latencyMs,
+            vpsTestResult = if (cur.vpsTestResult.status != VpsConnectionStatus.TESTING) {
+              VpsConnectionTestResult(
+                status = VpsConnectionStatus.CONNECTED,
+                latencyMs = sync.latencyMs,
+                message = "Sinkronisasi /api/state OK (${sync.latencyMs} ms).",
+                checkedAtMillis = sync.syncedAtMillis,
+              )
+            } else {
+              cur.vpsTestResult
+            },
             snackbarMessage = if (showFeedback) {
               "Sinkronisasi VPS berhasil (${sync.latencyMs} ms)"
             } else {
@@ -1993,6 +2002,16 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { cur ->
           cur.copy(
             vpsConnectionError = errMsg,
+            vpsTestResult = if (cur.vpsTestResult.status != VpsConnectionStatus.TESTING) {
+              VpsConnectionTestResult(
+                status = VpsConnectionStatus.FAILED,
+                latencyMs = null,
+                message = errMsg,
+                checkedAtMillis = System.currentTimeMillis(),
+              )
+            } else {
+              cur.vpsTestResult
+            },
             snackbarMessage = if (showFeedback) "Gagal terhubung ke VPS: $errMsg" else cur.snackbarMessage,
           )
         }

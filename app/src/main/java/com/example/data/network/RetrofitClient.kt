@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit
 
 data class VpsHealthDto(
   val status: String? = null,
+  val service: String? = null,
   val ok: Boolean? = null,
   val version: String? = null,
   @Json(name = "uptime_seconds") val uptimeSeconds: Double? = null,
@@ -331,6 +332,11 @@ class RetrofitClient(
   }
 
   companion object {
+    const val VPS_CONNECT_TIMEOUT_SECONDS = 30L
+    const val VPS_READ_TIMEOUT_SECONDS = 60L
+    const val VPS_WRITE_TIMEOUT_SECONDS = 30L
+    const val VPS_CALL_TIMEOUT_SECONDS = 65L
+
     private val LOOPBACK_HTTP_HOSTS = setOf(
       "127.0.0.1",
       "localhost",
@@ -364,15 +370,15 @@ class RetrofitClient(
       return if (base.endsWith("/")) base else "$base/"
     }
 
-    private fun defaultOkHttpClient(): OkHttpClient {
+    fun defaultOkHttpClient(): OkHttpClient {
       val logging = HttpLoggingInterceptor().apply {
         level = HttpLoggingInterceptor.Level.BASIC
       }
       return OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(12, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(VPS_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(VPS_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(VPS_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .callTimeout(VPS_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .addInterceptor(logging)
         .build()

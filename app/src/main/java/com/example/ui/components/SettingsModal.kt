@@ -197,6 +197,8 @@ fun SettingsModalSheet(
   preferredAllocationPct: Int = 90,
   onPreferredAllocationPctChange: (Int) -> Unit = {},
   hasActiveLiveSpotPositions: Boolean = false,
+  vpsLastSyncedMillis: Long = 0L,
+  vpsConnectionError: String? = null,
 ) {
   val context = LocalContext.current
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -502,6 +504,8 @@ fun SettingsModalSheet(
             liveApiStatusByExchange = liveApiStatusByExchange,
             cardPadding = cardPadding,
             hasActiveLiveSpotPositions = hasActiveLiveSpotPositions,
+            vpsLastSyncedMillis = vpsLastSyncedMillis,
+            vpsConnectionError = vpsConnectionError,
             onSelectExecutionMode = { mode ->
               if (mode != ExecutionEngineMode.VPS_CLOUD || ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)) {
                 selectedExecutionMode = mode
@@ -996,6 +1000,8 @@ private fun SettingsExchangeApiTabContent(
   liveApiStatusByExchange: Map<Exchange, LiveApiConnectionStatus>,
   cardPadding: androidx.compose.ui.unit.Dp,
   hasActiveLiveSpotPositions: Boolean = false,
+  vpsLastSyncedMillis: Long = 0L,
+  vpsConnectionError: String? = null,
   onSelectExecutionMode: (ExecutionEngineMode) -> Unit,
   onVpsUrlChange: (String) -> Unit,
   onApiTokenChange: (String) -> Unit,
@@ -1215,39 +1221,79 @@ private fun SettingsExchangeApiTabContent(
             if (isTesting) {
               CircularProgressIndicator(modifier = Modifier.size(16.dp), color = Ema21Cyan, strokeWidth = 2.dp)
               Spacer(modifier = Modifier.width(8.dp))
-              Text("Menguji Koneksi VPS...", style = MaterialTheme.typography.labelLarge)
+              Text("Menghubungkan / Bangun...", style = MaterialTheme.typography.labelLarge)
             } else {
               Icon(imageVector = Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(16.dp))
               Spacer(modifier = Modifier.width(8.dp))
-              Text("Tes Koneksi & Sinkronisasi", style = MaterialTheme.typography.labelLarge)
+              Text("Uji Koneksi VPS", style = MaterialTheme.typography.labelLarge)
             }
           }
-          if (vpsTestResult.status != VpsConnectionStatus.IDLE) {
-            val statusColor = when (vpsTestResult.status) {
-              VpsConnectionStatus.CONNECTED -> BullishEmerald
-              VpsConnectionStatus.FAILED -> BearishRose
-              VpsConnectionStatus.TESTING -> Ema21Cyan
-              VpsConnectionStatus.IDLE -> TextMuted
+          val effectiveStatus = when {
+            vpsTestResult.status == VpsConnectionStatus.TESTING -> VpsConnectionStatus.TESTING
+            vpsTestResult.status != VpsConnectionStatus.IDLE -> vpsTestResult.status
+            vpsConnectionError != null -> VpsConnectionStatus.FAILED
+            vpsLastSyncedMillis > 0L -> VpsConnectionStatus.CONNECTED
+            else -> VpsConnectionStatus.IDLE
+          }
+          val effectiveMessage = when {
+            vpsTestResult.status == VpsConnectionStatus.TESTING ->
+              vpsTestResult.message.ifBlank { "Menghubungkan / Bangun..." }
+            vpsTestResult.status != VpsConnectionStatus.IDLE -> vpsTestResult.message
+            vpsConnectionError != null -> vpsConnectionError
+            vpsLastSyncedMillis > 0L -> "Terhubung ke server VPS."
+            else -> "Belum ada hasil ping. Tekan \"Uji Koneksi VPS\" untuk memeriksa koneksi."
+          }
+          val statusColor = when (effectiveStatus) {
+            VpsConnectionStatus.CONNECTED -> BullishEmerald
+            VpsConnectionStatus.FAILED -> BearishRose
+            VpsConnectionStatus.TESTING -> Ema21Cyan
+            VpsConnectionStatus.IDLE -> TextMuted
+          }
+          val statusLabel = when (effectiveStatus) {
+            VpsConnectionStatus.IDLE -> "Terputus"
+            else -> effectiveStatus.labelId
+          }
+          val lastPingLabel = if (vpsLastSyncedMillis > 0L) {
+            "Ping terakhir: ${com.example.util.CurrencyFormatter.formatWibTimestamp(vpsLastSyncedMillis)}"
+          } else {
+            "Ping terakhir: Belum ada"
+          }
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(8.dp))
+              .background(statusColor.copy(alpha = 0.12f))
+              .border(1.dp, statusColor.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+              .padding(horizontal = 10.dp, vertical = 8.dp)
+              .testTag("vps_connection_test_status"),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+          ) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+              Text(
+                text = "Status: $statusLabel",
+                style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                color = statusColor,
+              )
+              vpsTestResult.latencyMs?.let {
+                Text(
+                  text = "Latency: $it ms",
+                  style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                  color = statusColor,
+                )
+              }
             }
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(statusColor.copy(alpha = 0.12f))
-                .border(1.dp, statusColor.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp)
-                .testTag("vps_connection_test_status"),
-              verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-              Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Status: ${vpsTestResult.status.labelId}", style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold), color = statusColor)
-                vpsTestResult.latencyMs?.let {
-                  Text("Latency: $it ms", style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold), color = statusColor)
-                }
-              }
-              if (vpsTestResult.message.isNotBlank()) {
-                Text(vpsTestResult.message, style = MaterialTheme.typography.bodySmall, color = TextPrimary)
-              }
+            Text(
+              text = lastPingLabel,
+              style = MonoTabularStyle.copy(fontSize = 11.sp),
+              color = TextSecondary,
+              modifier = Modifier.testTag("vps_last_ping_timestamp"),
+            )
+            if (effectiveMessage.isNotBlank()) {
+              Text(
+                text = effectiveMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextPrimary,
+              )
             }
           }
         }

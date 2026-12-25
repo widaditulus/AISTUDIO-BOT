@@ -179,11 +179,20 @@ class VpsBotRepository(
   override val mode: ExecutionEngineMode = ExecutionEngineMode.VPS_CLOUD
 
   override suspend fun testVpsConnection(config: ExecutionEngineConfig): VpsConnectionTestResult {
+    val rawUrl = config.vpsBaseUrl.trim()
+    if (rawUrl.isEmpty()) {
+      return VpsConnectionTestResult(
+        status = VpsConnectionStatus.FAILED,
+        latencyMs = null,
+        message = "URL kosong — masukkan URL server VPS/Render (contoh: https://nama-app.onrender.com).",
+        checkedAtMillis = System.currentTimeMillis(),
+      )
+    }
     val normalizedUrl = config.normalizedBaseUrlOrNull()
       ?: return VpsConnectionTestResult(
         status = VpsConnectionStatus.FAILED,
         latencyMs = null,
-        message = "URL Server VPS tidak valid atau masih kosong (contoh: https://123.45.67.89:8000).",
+        message = "Format URL Server VPS tidak valid atau bukan HTTPS (HTTP hanya diizinkan untuk localhost/127.0.0.1/::1).",
         checkedAtMillis = System.currentTimeMillis(),
       )
     val startNs = System.nanoTime()
@@ -192,15 +201,36 @@ class VpsBotRepository(
       val healthResp = api.checkHealth()
       if (healthResp.isSuccessful) {
         val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-        val body = healthResp.body()
-        val detail = body?.message?.takeIf { it.isNotBlank() }
-          ?: "Endpoint /health merespons OK (${latencyMs} ms)"
-        VpsConnectionTestResult(
-          status = VpsConnectionStatus.CONNECTED,
-          latencyMs = latencyMs,
-          message = detail,
-          checkedAtMillis = System.currentTimeMillis(),
-        )
+        // /health on the backend is unauthenticated; verify X-API-Token against /api/state when provided.
+        if (config.vpsApiToken.isNotBlank()) {
+          val stateResp = api.fetchState()
+          val totalLatencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+          if (stateResp.isSuccessful) {
+            VpsConnectionTestResult(
+              status = VpsConnectionStatus.CONNECTED,
+              latencyMs = totalLatencyMs,
+              message = "Endpoint /health & token /api/state terverifikasi OK (${totalLatencyMs} ms).",
+              checkedAtMillis = System.currentTimeMillis(),
+            )
+          } else {
+            VpsConnectionTestResult(
+              status = VpsConnectionStatus.FAILED,
+              latencyMs = totalLatencyMs,
+              message = formatHttpFailureMessage(stateResp.code(), stateResp.message()),
+              checkedAtMillis = System.currentTimeMillis(),
+            )
+          }
+        } else {
+          val body = healthResp.body()
+          val detail = body?.message?.takeIf { it.isNotBlank() }
+            ?: "Endpoint /health merespons OK (${latencyMs} ms). Isi X-API-Token bila server memerlukan autentikasi /api/state."
+          VpsConnectionTestResult(
+            status = VpsConnectionStatus.CONNECTED,
+            latencyMs = latencyMs,
+            message = detail,
+            checkedAtMillis = System.currentTimeMillis(),
+          )
+        }
       } else if (healthResp.code() == 404) {
         // Some VPS FastAPI deployments only expose /api/state
         val stateStartNs = System.nanoTime()
@@ -210,7 +240,7 @@ class VpsBotRepository(
           VpsConnectionTestResult(
             status = VpsConnectionStatus.CONNECTED,
             latencyMs = latencyMs,
-            message = "Sinkronisasi /api/state sukses (${latencyMs} ms)",
+            message = "Sinkronisasi /api/state sukses (${latencyMs} ms).",
             checkedAtMillis = System.currentTimeMillis(),
           )
         } else {
@@ -726,15 +756,19 @@ class VpsBotRepository(
   }
 
   private fun formatHttpFailureMessage(code: Int, rawMessage: String): String = when (code) {
-    401, 403 -> "Autentikasi gagal (HTTP $code): API Secret Token (X-API-Token) ditolak VPS."
-    404 -> "Endpoint VPS tidak ditemukan (HTTP 404). Pastikan server Python FastAPI aktif."
-    else -> "Server VPS error (HTTP $code${if (rawMessage.isNotBlank()) " · $rawMessage" else ""})."
+    401, 403 -> "HTTP $code Token salah — API Secret Token (X-API-Token) ditolak VPS."
+    404 -> "HTTP 404 — endpoint VPS tidak ditemukan. Pastikan server Python FastAPI aktif."
+    502, 503, 504 -> "HTTP $code Server Sleep / Sedang Bangun — tunggu 30–60 detik lalu coba lagi."
+    else -> "HTTP $code — ${rawMessage.ifBlank { "Server VPS error" }}."
   }
 
   private fun formatExceptionMessage(err: Exception): String = when (err) {
-    is SocketTimeoutException -> "Koneksi ke server VPS timeout (>12 detik)."
-    is IOException -> "Server VPS tidak dapat dijangkau (${err.localizedMessage ?: "jaringan terputus"})."
-    else -> err.localizedMessage ?: "Gagal terhubung ke server VPS."
+    is SocketTimeoutException ->
+      "Timeout (>${RetrofitClient.VPS_READ_TIMEOUT_SECONDS} detik) — server VPS/Render kemungkinan masih bangun dari sleep."
+    is IOException ->
+      "Tidak dapat dijangkau (${err::class.java.simpleName}: ${err.localizedMessage ?: err.message ?: "jaringan terputus"})."
+    else ->
+      "${err::class.java.simpleName}: ${err.localizedMessage ?: err.message ?: "Gagal terhubung ke server VPS."}"
   }
 
   /**

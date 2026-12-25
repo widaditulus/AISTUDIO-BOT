@@ -60,4 +60,53 @@ class HeaderBadgePolicyTest {
     assertEquals("VPS · Terputus", vpsDisconnected.label)
     assertFalse(vpsDisconnected.isPulsing)
   }
+
+  @Test
+  fun isVpsProvenConnectedRequiresRealSuccessAndNoError() {
+    // Must stay false initially before any successful ping or sync even when error is null
+    assertFalse(
+      HeaderBadgePolicy.isVpsProvenConnected(
+        isInternetConnected = true,
+        vpsConnectionError = null,
+        vpsLastSyncedMillis = 0L,
+        vpsTestStatus = com.example.data.local.VpsConnectionStatus.IDLE,
+      ),
+    )
+    // True once sync succeeded with no error and internet online
+    assertTrue(
+      HeaderBadgePolicy.isVpsProvenConnected(
+        isInternetConnected = true,
+        vpsConnectionError = null,
+        vpsLastSyncedMillis = 1_700_000_000_000L,
+        vpsTestStatus = com.example.data.local.VpsConnectionStatus.IDLE,
+      ),
+    )
+    // True when health-check test succeeded with no error and internet online
+    assertTrue(
+      HeaderBadgePolicy.isVpsProvenConnected(
+        isInternetConnected = true,
+        vpsConnectionError = null,
+        vpsLastSyncedMillis = 0L,
+        vpsTestStatus = com.example.data.local.VpsConnectionStatus.CONNECTED,
+      ),
+    )
+    // False when error exists even with past sync timestamp
+    assertFalse(
+      HeaderBadgePolicy.isVpsProvenConnected(
+        isInternetConnected = true,
+        vpsConnectionError = "HTTP 502 Server Sleep",
+        vpsLastSyncedMillis = 1_700_000_000_000L,
+        vpsTestStatus = com.example.data.local.VpsConnectionStatus.CONNECTED,
+      ),
+    )
+    // False when offline
+    assertFalse(
+      HeaderBadgePolicy.isVpsProvenConnected(
+        isInternetConnected = false,
+        vpsConnectionError = null,
+        vpsLastSyncedMillis = 1_700_000_000_000L,
+        vpsTestStatus = com.example.data.local.VpsConnectionStatus.CONNECTED,
+      ),
+    )
+  }
 }
