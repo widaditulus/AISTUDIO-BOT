@@ -29,10 +29,35 @@ class HeaderBadgePolicyTest {
 
   @Test
   fun engineAndConnectionInfoStaySecondary() {
-    assertEquals("Lokal HP", HeaderBadgePolicy.engineLabel(isVpsCloud = false))
-    assertEquals("VPS · Pantau", HeaderBadgePolicy.engineLabel(isVpsCloud = true))
+    assertEquals("Lokal HP · Jeda", HeaderBadgePolicy.engineLabel(isVpsCloud = false))
+    assertEquals("Lokal HP · Aktif", HeaderBadgePolicy.engineLabel(isVpsCloud = false, isBotRunning = true))
+    assertEquals("VPS · Terhubung (Pantau)", HeaderBadgePolicy.engineLabel(isVpsCloud = true, isVpsConnected = true))
+    assertEquals("VPS · Terputus", HeaderBadgePolicy.engineLabel(isVpsCloud = true, isVpsConnected = false))
     assertEquals("• 18:52 WIB", HeaderBadgePolicy.connectionLabel(isOnline = true, updatedWib = "18:52 WIB"))
     assertEquals("Offline", HeaderBadgePolicy.connectionLabel(isOnline = false, updatedWib = "18:52 WIB"))
     assertTrue(HeaderBadgePolicy.MODE_FONT_SP > HeaderBadgePolicy.SECONDARY_FONT_SP)
+  }
+
+  @Test
+  fun engineBadgeExposesAccurateToneAndPulseState() {
+    val localActive = HeaderBadgePolicy.engineBadge(isVpsCloud = false, isBotRunning = true, isVpsConnected = true)
+    assertEquals(com.example.ui.components.EngineBadgeTone.LOCAL_ACTIVE, localActive.tone)
+    assertEquals("Lokal HP · Aktif", localActive.label)
+    assertTrue(localActive.isPulsing)
+
+    val localPaused = HeaderBadgePolicy.engineBadge(isVpsCloud = false, isBotRunning = false, isVpsConnected = true)
+    assertEquals(com.example.ui.components.EngineBadgeTone.LOCAL_PAUSED, localPaused.tone)
+    assertEquals("Lokal HP · Jeda", localPaused.label)
+    assertFalse(localPaused.isPulsing)
+
+    val vpsConnected = HeaderBadgePolicy.engineBadge(isVpsCloud = true, isBotRunning = true, isVpsConnected = true)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_CONNECTED, vpsConnected.tone)
+    assertEquals("VPS · Terhubung (Pantau)", vpsConnected.label)
+    assertTrue(vpsConnected.isPulsing)
+
+    val vpsDisconnected = HeaderBadgePolicy.engineBadge(isVpsCloud = true, isBotRunning = true, isVpsConnected = false)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_DISCONNECTED, vpsDisconnected.tone)
+    assertEquals("VPS · Terputus", vpsDisconnected.label)
+    assertFalse(vpsDisconnected.isPulsing)
   }
 }

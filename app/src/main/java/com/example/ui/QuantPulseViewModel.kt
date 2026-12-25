@@ -814,7 +814,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             botState = updatedBot,
             snackbarMessage = when {
               needsVerificationPause ->
-                "Bursa bot diubah ke ${exchange.displayName}. Bot dijeda â€” verifikasi API ${exchange.displayName} dulu."
+                "Bursa bot diubah ke ${exchange.displayName}. Bot dijeda — verifikasi API ${exchange.displayName} dulu."
               currentBot.executionMode == BotExecutionMode.PAPER_SIMULATION ->
                 "Bot Simulasi disesuaikan ke ${exchange.displayName} ($quote)"
               else ->
@@ -904,7 +904,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       _uiState.update {
         it.copy(
           isInternetConnected = false,
-          snackbarMessage = "Koneksi internet offline â€” tidak dapat memindai RSI saat ini.",
+          snackbarMessage = "Koneksi internet offline — tidak dapat memindai RSI saat ini.",
         )
       }
       return
@@ -943,7 +943,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       _uiState.update {
         it.copy(
           isInternetConnected = false,
-          snackbarMessage = "Koneksi internet offline â€” tidak dapat memindai Altcoin Radar saat ini.",
+          snackbarMessage = "Koneksi internet offline — tidak dapat memindai Altcoin Radar saat ini.",
         )
       }
       return
@@ -1456,12 +1456,12 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         repository.saveBotState(updatedBot)
         val modeLabel = if (updatedBot.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY) "Bot Akun Asli" else "Bot Simulasi"
         val riskSuffix = if (analysis.isPrimaryStrategyHighRisk) {
-          " Â· Peringatan: Historis RISIKO TINGGI (TAHAN) â€” tetap seleksi manual!"
+          " · Peringatan: Historis RISIKO TINGGI (TAHAN) — tetap seleksi manual!"
         } else {
-          " Â· Status LAYAK"
+          " · Status LAYAK"
         }
         snackbarText = if (needsVerificationReset) {
-          "Target ${analysis.symbol} diterapkan ke $modeLabel. Bot dijeda â€” verifikasi API ${newExchange.displayName} dulu.$riskSuffix"
+          "Target ${analysis.symbol} diterapkan ke $modeLabel. Bot dijeda — verifikasi API ${newExchange.displayName} dulu.$riskSuffix"
         } else {
           "Target ${analysis.symbol} (${newExchange.displayName}, TF ${plan.recommendedTimeframe.key}) diterapkan ke $modeLabel$riskSuffix"
         }
@@ -1663,7 +1663,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     bundles.forEach { (ex, bundle) ->
       val prev = prevSnapshots[ex]
       val curr = bundle.snapshot
-      // Suppress noisy FEE_OR_TAX popups â€” official fee constants live in ExchangeFeeRegistry
+      // Suppress noisy FEE_OR_TAX popups — official fee constants live in ExchangeFeeRegistry
       newlyDetectedAlerts += ExchangePolicyDetector.detectPolicyChanges(prev, curr, nowMs)
         .filter { it.category != PolicyChangeCategory.FEE_OR_TAX }
 
@@ -1705,7 +1705,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       uniqueNewAlerts.isNotEmpty() ->
         "Perubahan kebijakan terdeteksi: ${uniqueNewAlerts.first().titleId}"
       showFeedback ->
-        "Pemindaian selesai â€” kebijakan Indodax, Binance & HTX sesuai baseline terkini."
+        "Pemindaian selesai — kebijakan Indodax, Binance & HTX sesuai baseline terkini."
       else -> stateNow.snackbarMessage
     }
 
@@ -1773,7 +1773,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         snackbarText = if (useAutoLatest) {
           "Biaya ${exchange.displayName} memakai tarif terkini otomatis"
         } else {
-          "Biaya ${exchange.displayName} disimpan: Beli ${CurrencyFormatter.formatFeePercent(takerBuyPct)}% â€¢ Jual ${CurrencyFormatter.formatFeePercent(takerSellPct)}%"
+          "Biaya ${exchange.displayName} disimpan: Beli ${CurrencyFormatter.formatFeePercent(takerBuyPct)}% • Jual ${CurrencyFormatter.formatFeePercent(takerSellPct)}%"
         },
       )
       if (useAutoLatest) {
@@ -1897,7 +1897,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         it.copy(
           executionConfig = it.executionConfig.copy(executionMode = ExecutionEngineMode.LOCAL_DEVICE),
           vpsConnectionError = null,
-          snackbarMessage = "Dialihkan ke Mode Lokal (HP) â€” bot berjalan mandiri di perangkat ini",
+          snackbarMessage = "Dialihkan ke Mode Lokal (HP) — bot berjalan mandiri di perangkat ini",
         )
       }
       if (_uiState.value.botState.isRunning) {
@@ -2503,9 +2503,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
               botState = updatedBot,
               vpsConnectionError = if (execConfig.isVpsCloud) null else it.vpsConnectionError,
               snackbarMessage = if (execConfig.isVpsCloud) {
-                "Perintah reset simulasi terkirim ke VPS Â· Posisi & statistik dibersihkan"
+                "Perintah reset simulasi terkirim ke VPS · Posisi & statistik dibersihkan"
               } else {
-                "Simulasi di-reset Â· Posisi paper & statistik dibersihkan ke modal awal"
+                "Simulasi di-reset · Posisi paper & statistik dibersihkan ke modal awal"
               },
             )
           }
@@ -2535,7 +2535,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           val next = it.copy(
             botState = updated,
             snackbarMessage = if (mode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY) {
-              "Mode Akun Asli aktif â€” Bot hanya diizinkan Buy & Sell Spot (tanpa transfer dana keluar)"
+              "Mode Akun Asli aktif — Bot hanya diizinkan Buy & Sell Spot (tanpa transfer dana keluar)"
             } else {
               "Mode Simulasi (Paper) aktif"
             },
@@ -2933,7 +2933,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         val activeRegime = _uiState.value.botAdvisoryAnalysis?.marketRegime
           ?: _uiState.value.marketAnalysis?.marketRegime
         val regimeLockSuffix = if (target && activeRegime == MarketRegime.BEARISH_CORRECTION) {
-          " Â· Regime Safety Lock aktif: entry Tranche 1 ditahan hingga konfirmasi reversal 15m/60m"
+          " · Regime Safety Lock aktif: entry Tranche 1 ditahan hingga konfirmasi reversal 15m/60m"
         } else {
           ""
         }
@@ -2941,7 +2941,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           val next = state.copy(
             botState = updated,
             snackbarMessage = if (target) {
-              "$modeLabel aktif â€” berjalan terus selama internet tersambung$regimeLockSuffix"
+              "$modeLabel aktif — berjalan terus selama internet tersambung$regimeLockSuffix"
             } else {
               "$modeLabel dihentikan"
             },
@@ -3029,9 +3029,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           exchange = ex,
           pair = updated.config.activePairs.firstOrNull() ?: ex.pairs.first(),
           action = if (choice == LiveStopChoice.CANCEL_PENDING) {
-            "LIVE STOP â€¢ ORDER TERTUNDA DIBATALKAN"
+            "LIVE STOP • ORDER TERTUNDA DIBATALKAN"
           } else {
-            "LIVE STOP â€¢ POSISI DITAHAN"
+            "LIVE STOP • POSISI DITAHAN"
           },
           detailId = if (choice == LiveStopChoice.CANCEL_PENDING) {
             when {
@@ -3060,12 +3060,12 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
               botState = updated,
               snackbarMessage = if (choice == LiveStopChoice.CANCEL_PENDING) {
                 if (retainedCount > 0) {
-                  "Bot dihentikan Â· $retainedCount order TETAP aktif di bursa/aplikasi Â· posisi ditahan"
+                  "Bot dihentikan · $retainedCount order TETAP aktif di bursa/aplikasi · posisi ditahan"
                 } else {
-                  "Bot dihentikan Â· antrean tertunda dibatalkan Â· posisi tetap ditahan"
+                  "Bot dihentikan · antrean tertunda dibatalkan · posisi tetap ditahan"
                 }
               } else {
-                "Bot dihentikan Â· posisi tetap ditahan (HOLDING)"
+                "Bot dihentikan · posisi tetap ditahan (HOLDING)"
               },
             ),
           )
@@ -3526,7 +3526,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     if (curBot.isRunning) {
       appendRuntimeSystemLog(
         action = "KONEKSI PULIH",
-        detailId = "Internet tersambung kembali â€” bot otomatis melanjutkan pemantauan & eksekusi.",
+        detailId = "Internet tersambung kembali — bot otomatis melanjutkan pemantauan & eksekusi.",
         status = LogStatus.SUCCESS,
       )
     }
@@ -3623,7 +3623,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
           val next = it.copy(
             botState = updatedBot,
-            snackbarMessage = "Mode Spot Beli Rendah Â· Jual Tinggi (Anti-Cutloss) diterapkan untuk Indodax",
+            snackbarMessage = "Mode Spot Beli Rendah · Jual Tinggi (Anti-Cutloss) diterapkan untuk Indodax",
           )
           enrichStateWithRiskAndSlots(
             next.copy(
@@ -3659,7 +3659,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
           val next = state.copy(
             botState = updatedBot,
-            snackbarMessage = "Rekomendasi ${advisory.recommendedStrategy.shortNumberLabel} (${advisory.recommendedStrategy.titleId}) diterapkan Â· TP +${newConfig.takeProfitPercent}%",
+            snackbarMessage = "Rekomendasi ${advisory.recommendedStrategy.shortNumberLabel} (${advisory.recommendedStrategy.titleId}) diterapkan · TP +${newConfig.takeProfitPercent}%",
           )
           enrichStateWithRiskAndSlots(
             next.copy(
@@ -3889,11 +3889,11 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         capital == null || capital < minOrder ->
           "Modal/order minimal ${CurrencyFormatter.formatPrice(minOrder, quote)} pada ${targetExchange.displayName}"
         maxPos == null || maxPos !in 1..7 ->
-          "Maksimal Slot Aktif wajib antara 1 â€“ 7 slot"
+          "Maksimal Slot Aktif wajib antara 1 – 7 slot"
         !slValid ->
-          "Batas Stop-Loss wajib antara ${BotRiskEvaluator.MIN_STOP_LOSS_PCT}% â€“ ${BotRiskEvaluator.MAX_STOP_LOSS_PCT}%"
+          "Batas Stop-Loss wajib antara ${BotRiskEvaluator.MIN_STOP_LOSS_PCT}% – ${BotRiskEvaluator.MAX_STOP_LOSS_PCT}%"
         !dcaValid ->
-          "Batas Trigger Averaging / DCA wajib antara 0.5% â€“ ${BotRiskEvaluator.MAX_STOP_LOSS_PCT}%"
+          "Batas Trigger Averaging / DCA wajib antara 0.5% – ${BotRiskEvaluator.MAX_STOP_LOSS_PCT}%"
         tp == null || !tp.isFinite() || tp <= feeProfile.minRequiredTpPct ->
           "Target TP harus lebih besar dari ${CurrencyFormatter.formatFeePercent(feeProfile.minRequiredTpPct)}% agar untung bersih"
         tp > BotRiskEvaluator.MAX_TAKE_PROFIT_PCT ->
@@ -3902,7 +3902,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           "Batas rugi harian wajib antara 0% (Nonaktif) hingga 50%"
         trailingPullback == null || !trailingPullback.isFinite() ||
           trailingPullback !in BotRiskEvaluator.MIN_TRAILING_PULLBACK_PCT..BotRiskEvaluator.MAX_TRAILING_PULLBACK_PCT ->
-          "Toleransi trailing pullback wajib antara ${BotRiskEvaluator.MIN_TRAILING_PULLBACK_PCT}% â€“ ${BotRiskEvaluator.MAX_TRAILING_PULLBACK_PCT}%"
+          "Toleransi trailing pullback wajib antara ${BotRiskEvaluator.MIN_TRAILING_PULLBACK_PCT}% – ${BotRiskEvaluator.MAX_TRAILING_PULLBACK_PCT}%"
         else -> "Periksa modal, maks slot (1-7), SL/DCA, dan TP (> break-even)"
       }
       _uiState.update { it.copy(snackbarMessage = reason) }
@@ -3970,9 +3970,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           val next = it.copy(
             botState = updatedBot,
             snackbarMessage = if (needsVerificationReset) {
-              "Pengaturan disimpan. Bot dijeda â€” verifikasi API ${targetExchange.displayName} terlebih dahulu."
+              "Pengaturan disimpan. Bot dijeda — verifikasi API ${targetExchange.displayName} terlebih dahulu."
             } else if (newConfig.isProfitOnlyGuardActive) {
-              "Pengaturan (${strategy.titleId}) tersimpan â€¢ Anti-Cutloss & Trailing Stop ON"
+              "Pengaturan (${strategy.titleId}) tersimpan • Anti-Cutloss & Trailing Stop ON"
             } else {
               "Pengaturan bot (${strategy.titleId}) berhasil disimpan"
             },
@@ -4104,7 +4104,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         val topHint = scan?.top7Radar?.firstOrNull()?.symbol ?: "memindai..."
         "Mode Auto-Radar Top 7 aktif (Fokus 1 Slot terbaik: $topHint)"
       } else {
-        "Mode Checklist Manual aktif â€” pilih hingga $MAX_BOT_ACTIVE_PAIRS pair."
+        "Mode Checklist Manual aktif — pilih hingga $MAX_BOT_ACTIVE_PAIRS pair."
       }
       nextCfg to msg
     }
@@ -4250,12 +4250,12 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       val minOrderBd = CapitalSplitMath.minimumOrderNotional(ex, quote)
       val minOrder = minOrderBd.toDouble()
       if (!CapitalSplitMath.meetsMinimum(plan.tranche1Capital, minOrderBd)) {
-        return@mutateBotSelection cfg to "Alokasi $safePct% (${CurrencyFormatter.formatPrice(deployableDouble, quote)}) dibagi $slotCount slot (${CurrencyFormatter.formatPrice(perSlot, quote)}) Â· T1 ${CurrencyFormatter.formatPrice(plan.tranche1Capital.toDouble(), quote)} masih di bawah minimal order ${CurrencyFormatter.formatPrice(minOrder, quote)}."
+        return@mutateBotSelection cfg to "Alokasi $safePct% (${CurrencyFormatter.formatPrice(deployableDouble, quote)}) dibagi $slotCount slot (${CurrencyFormatter.formatPrice(perSlot, quote)}) · T1 ${CurrencyFormatter.formatPrice(plan.tranche1Capital.toDouble(), quote)} masih di bawah minimal order ${CurrencyFormatter.formatPrice(minOrder, quote)}."
       }
       // Both fields are the canonical source for sizing: the executor reads
       // orderCapital, while the rest of the UI reads capitalAllocationPct.
       cfg.copy(orderCapital = perSlot, capitalAllocationPct = safePct) to
-        "Modal/slot dibagi rata ($safePct%) ke ${CurrencyFormatter.formatPrice(perSlot, quote)} ($slotCount slot Â· cadangan $reservePct%)"
+        "Modal/slot dibagi rata ($safePct%) ke ${CurrencyFormatter.formatPrice(perSlot, quote)} ($slotCount slot · cadangan $reservePct%)"
     }
   }
 
@@ -6167,9 +6167,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
               portfolioLastUpdatedMillis = System.currentTimeMillis(),
               pendingEmergencyClosePositionId = if (blockedByNoLoss) positionId else it.pendingEmergencyClosePositionId,
               snackbarMessage = if (blockedByNoLoss) {
-                "SELL_BLOCKED_BELOW_NET_FLOOR: Net profit < +0.80% â€” konfirmasi Tutup Paksa Darurat jika ingin menutup rugi."
+                "SELL_BLOCKED_BELOW_NET_FLOOR: Net profit < +0.80% — konfirmasi Tutup Paksa Darurat jika ingin menutup rugi."
               } else {
-                "Posisi ditutup (Profit Bersih â‰¥ +0.80%) pada harga live"
+                "Posisi ditutup (Profit Bersih ≥ +0.80%) pada harga live"
               },
             ),
           )
@@ -8386,7 +8386,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             if (livePrice != null) {
               "Data live & support $targetPair dimuat ke Kalkulator Bottom-Fishing"
             } else {
-              "Gagal mengambil harga live $targetPair â€” isi harga acuan manual"
+              "Gagal mengambil harga live $targetPair — isi harga acuan manual"
             }
           } else {
             state.snackbarMessage
@@ -8671,7 +8671,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         state.copy(
           isRunningBacktest = false,
           backtestSimulationReport = report,
-          snackbarMessage = "Backtest Walk-Forward $pair (${tf.key}) selesai Â· ${report.totalTradesExecuted} trade",
+          snackbarMessage = "Backtest Walk-Forward $pair (${tf.key}) selesai · ${report.totalTradesExecuted} trade",
         )
       }
     }

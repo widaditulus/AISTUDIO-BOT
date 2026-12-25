@@ -922,7 +922,7 @@ class LiveExchangeDataSource(
       }
     }
 
-  /** Binance exchangeInfo â†’ status/permissions/tags per symbol. Empty map must fail closed. */
+  /** Binance exchangeInfo → status/permissions/tags per symbol. Empty map must fail closed. */
   private fun parseBinanceSpotMetadata(raw: String): Map<String, SpotPairMetadata> {
     val symbols = runCatching { JSONObject(raw).optJSONArray("symbols") }.getOrNull() ?: return emptyMap()
     val out = LinkedHashMap<String, SpotPairMetadata>()
@@ -946,7 +946,7 @@ class LiveExchangeDataSource(
     return out
   }
 
-  /** HTX symbols â†’ state per symbol; only `online` is tradable. */
+  /** HTX symbols → state per symbol; only `online` is tradable. */
   private fun parseHtxSpotMetadata(raw: String): Map<String, SpotPairMetadata> {
     val data = runCatching { JSONObject(raw).optJSONArray("data") }.getOrNull() ?: return emptyMap()
     val out = LinkedHashMap<String, SpotPairMetadata>()

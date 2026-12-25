@@ -925,20 +925,58 @@ private fun QuantPulseTopHeader(
           )
         }
         val isVpsEngine = uiState.executionConfig.isVpsCloud
-        Box(
+        val isVpsConnected = uiState.isInternetConnected && uiState.vpsConnectionError == null
+        val engineBadge = HeaderBadgePolicy.engineBadge(
+          isVpsCloud = isVpsEngine,
+          isBotRunning = isBotRunning,
+          isVpsConnected = isVpsConnected,
+        )
+        val (engineFg, engineBg, engineBorder) = when (engineBadge.tone) {
+          com.example.ui.components.EngineBadgeTone.LOCAL_ACTIVE -> Triple(
+            BullishEmerald,
+            BullishEmerald.copy(alpha = 0.16f),
+            BullishEmerald.copy(alpha = 0.45f),
+          )
+          com.example.ui.components.EngineBadgeTone.LOCAL_PAUSED -> Triple(
+            TextMuted,
+            ElevatedSurface.copy(alpha = 0.65f),
+            BorderSubtle,
+          )
+          com.example.ui.components.EngineBadgeTone.VPS_CONNECTED -> Triple(
+            Ema21Cyan,
+            Ema21Cyan.copy(alpha = 0.16f),
+            Ema21Cyan.copy(alpha = 0.45f),
+          )
+          com.example.ui.components.EngineBadgeTone.VPS_DISCONNECTED -> Triple(
+            BearishRose,
+            BearishRose.copy(alpha = 0.16f),
+            BearishRose.copy(alpha = 0.55f),
+          )
+        }
+        Row(
           modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (isVpsEngine) Ema21Cyan.copy(alpha = 0.10f) else ElevatedSurface.copy(alpha = 0.6f))
-            .padding(horizontal = 5.dp, vertical = 1.dp)
+            .background(engineBg)
+            .border(1.dp, engineBorder, RoundedCornerShape(50))
+            .padding(horizontal = 7.dp, vertical = 2.dp)
             .testTag("header_execution_engine_badge"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+          Box(
+            modifier = Modifier
+              .size(6.dp)
+              .alpha(if (engineBadge.isPulsing) pulseAlpha else 1f)
+              .clip(CircleShape)
+              .background(engineFg),
+          )
           Text(
-            text = HeaderBadgePolicy.engineLabel(isVpsEngine),
+            text = engineBadge.label,
             style = MaterialTheme.typography.labelSmall.copy(
               fontSize = HeaderBadgePolicy.SECONDARY_FONT_SP.sp,
-              fontWeight = FontWeight.Normal,
+              fontWeight = FontWeight.SemiBold,
             ),
-            color = if (isVpsEngine) Ema21Cyan else TextMuted,
+            color = engineFg,
             softWrap = true,
           )
         }

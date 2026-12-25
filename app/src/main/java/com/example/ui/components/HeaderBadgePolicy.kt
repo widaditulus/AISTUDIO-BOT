@@ -7,6 +7,19 @@ data class HeaderModeBadge(
   val isPrimary: Boolean,
 )
 
+enum class EngineBadgeTone {
+  LOCAL_ACTIVE,
+  LOCAL_PAUSED,
+  VPS_CONNECTED,
+  VPS_DISCONNECTED,
+}
+
+data class HeaderEngineBadge(
+  val label: String,
+  val tone: EngineBadgeTone,
+  val isPulsing: Boolean,
+)
+
 object HeaderBadgePolicy {
   const val MODE_FONT_SP = 12.5f
   const val SECONDARY_FONT_SP = 9.5f
@@ -22,7 +35,42 @@ object HeaderBadgePolicy {
     isPrimary = true,
   )
 
-  fun engineLabel(isVpsCloud: Boolean): String = if (isVpsCloud) "VPS · Pantau" else "Lokal HP"
+  fun engineBadge(
+    isVpsCloud: Boolean,
+    isBotRunning: Boolean,
+    isVpsConnected: Boolean,
+  ): HeaderEngineBadge = when {
+    isVpsCloud && isVpsConnected -> HeaderEngineBadge(
+      label = "VPS · Terhubung (Pantau)",
+      tone = EngineBadgeTone.VPS_CONNECTED,
+      isPulsing = true,
+    )
+    isVpsCloud -> HeaderEngineBadge(
+      label = "VPS · Terputus",
+      tone = EngineBadgeTone.VPS_DISCONNECTED,
+      isPulsing = false,
+    )
+    isBotRunning -> HeaderEngineBadge(
+      label = "Lokal HP · Aktif",
+      tone = EngineBadgeTone.LOCAL_ACTIVE,
+      isPulsing = true,
+    )
+    else -> HeaderEngineBadge(
+      label = "Lokal HP · Jeda",
+      tone = EngineBadgeTone.LOCAL_PAUSED,
+      isPulsing = false,
+    )
+  }
+
+  fun engineLabel(
+    isVpsCloud: Boolean,
+    isBotRunning: Boolean = false,
+    isVpsConnected: Boolean = true,
+  ): String = engineBadge(
+    isVpsCloud = isVpsCloud,
+    isBotRunning = isBotRunning,
+    isVpsConnected = isVpsConnected,
+  ).label
 
   fun connectionLabel(isOnline: Boolean, updatedWib: String): String =
     if (isOnline) "• $updatedWib" else "Offline"
