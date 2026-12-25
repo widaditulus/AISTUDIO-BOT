@@ -1533,12 +1533,12 @@ fun BotSafetyConfirmationDialog(
           text = when {
             !targetRunning ->
               if (isVpsCloud) {
-                "Perintah berhenti akan dikirim ke server VPS (monitor/simulasi cloud). Siklus trading pasar penuh belum berjalan di VPS."
+                "Perintah berhenti akan dikirim ke server VPS (Pemantauan Saja). Siklus trading pasar penuh belum berjalan di VPS."
               } else {
                 "Bot akan dihentikan sekarang dan tidak lagi memantau sinyal atau mengeksekusi transaksi otomatis."
               }
             isVpsCloud ->
-              "Mode Monitor / Simulasi Cloud: perintah dikirim ke server VPS untuk pemantauan & simulasi. Siklus trading pasar penuh belum berjalan di VPS."
+              "Mode VPS — Pemantauan Saja: perintah dikirim ke server VPS untuk pemantauan & simulasi. Siklus trading pasar penuh belum berjalan di VPS."
             isLive ->
               "Perhatian: Bot akan mengeksekusi beli dan jual nyata pada akun trading Spot Anda (izin penarikan dan transfer tetap diblokir penuh)."
             else ->
@@ -1557,7 +1557,7 @@ fun BotSafetyConfirmationDialog(
         ) {
           SafetySummaryRow(
             "Mesin Eksekusi",
-            if (isVpsCloud) "Monitor / Simulasi Cloud" else "Lokal HP (Latar Belakang)",
+            if (isVpsCloud) "VPS — Pemantauan Saja" else "Lokal HP (Latar Belakang)",
             valueColor = if (isVpsCloud) Ema21Cyan else BullishEmerald,
           )
           SafetySummaryRow("Mode Bot", if (isLive) "Akun Asli (Spot)" else "Simulasi (Paper)")

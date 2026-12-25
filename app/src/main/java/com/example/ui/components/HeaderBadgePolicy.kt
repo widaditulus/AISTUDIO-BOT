@@ -22,7 +22,7 @@ object HeaderBadgePolicy {
     isPrimary = true,
   )
 
-  fun engineLabel(isVpsCloud: Boolean): String = if (isVpsCloud) "Cloud" else "Lokal HP"
+  fun engineLabel(isVpsCloud: Boolean): String = if (isVpsCloud) "VPS · Pantau" else "Lokal HP"
 
   fun connectionLabel(isOnline: Boolean, updatedWib: String): String =
     if (isOnline) "• $updatedWib" else "Offline"

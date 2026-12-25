@@ -1345,6 +1345,7 @@ data class ExecutionLog(
 )
 
 enum class PendingOrderStatus {
+  SUBMITTING,
   PENDING_RECONCILE,
   UNCERTAIN,
   RECONCILED_FILLED,
@@ -1353,8 +1354,9 @@ enum class PendingOrderStatus {
 }
 
 /**
- * Durable record of a live POST whose outcome is unknown. It must survive a
- * restart and block any second order on the same pair until reconciled.
+ * Durable record of a live POST whose outcome is unknown (or persisted intent
+ * before POST is sent). It must survive a restart and block any second order
+ * on the same pair until reconciled.
  */
 data class PendingOrder(
   val clientOrderId: String,
@@ -1379,9 +1381,14 @@ data class PendingOrder(
   val filledQuoteAmount: Double = 0.0,
   /** Cumulative coin qty already booked into [positionId] from this clientOrderId. */
   val adoptedQty: Double = 0.0,
+  /** [T2] Consecutive NOT_FOUND responses observed during reconciliation. */
+  val notFoundConfirmations: Int = 0,
+  /** [T2] Timestamp (epoch ms) of the last NOT_FOUND confirmation. */
+  val lastNotFoundAtMillis: Long = 0L,
 ) {
   val id: String get() = clientOrderId
-  val isActive: Boolean get() = status == PendingOrderStatus.PENDING_RECONCILE ||
+  val isActive: Boolean get() = status == PendingOrderStatus.SUBMITTING ||
+    status == PendingOrderStatus.PENDING_RECONCILE ||
     status == PendingOrderStatus.UNCERTAIN ||
     status == PendingOrderStatus.RECONCILE_FAILED
 }

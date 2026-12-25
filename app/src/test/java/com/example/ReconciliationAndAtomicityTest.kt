@@ -161,7 +161,7 @@ class ReconciliationAndAtomicityTest {
 
   @Test
   fun `VPS mode is labelled monitor simulation cloud`() {
-    assertEquals("Mode Monitor / Simulasi Cloud", ExecutionEngineMode.VPS_CLOUD.titleId)
-    assertTrue(ExecutionEngineMode.VPS_CLOUD.descriptionId.contains("belum berjalan di VPS"))
+    assertEquals("Mode VPS — Pemantauan Saja", ExecutionEngineMode.VPS_CLOUD.titleId)
+    assertTrue(ExecutionEngineMode.VPS_CLOUD.descriptionId.contains("Pemantauan Saja"))
   }
 }

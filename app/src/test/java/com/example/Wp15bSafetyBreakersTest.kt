@@ -153,22 +153,22 @@ class Wp15bSafetyBreakersTest {
       nowMillis = 10_000L,
     )
     assertTrue(exit.allowed)
-    assertTrue(so.allowed)
+    assertFalse(so.allowed)
   }
 
   @Test
-  fun wiring_newBuyPathsUseGate_exitsAndSafetyOrdersDoNot() {
+  fun wiring_newBuyAndSafetyOrderPathsUseGate_exitsDoNot() {
     val vm = readSource("ui/QuantPulseViewModel.kt")
     val engine = readSource("data/bot/PaperTradingBotEngine.kt")
-    assertTrue(vm.contains("evaluateNewBuySafety()"))
+    assertTrue(vm.contains("evaluateNewBuySafety("))
     assertTrue(vm.contains("path\" to \"MANUAL_BUY\"") || vm.contains("MANUAL_BUY"))
     assertTrue(vm.contains("LIVE_AUTO_BUY"))
     assertTrue(vm.contains("newEntryBlockReason = paperSafety.blockReasonForUi"))
     assertTrue(engine.contains("newEntryBlockReason"))
     val soFn = extractFunctionBody(vm, "private suspend fun executeLiveSafetyOrderIfEligible")
     val exitFn = extractFunctionBody(vm, "private suspend fun executeLiveExitsInternal")
-    assertFalse(soFn.contains("evaluateNewBuySafety"))
-    assertFalse(soFn.contains("NewEntrySafetyGate"))
+    assertTrue(soFn.contains("evaluateNewBuySafety"))
+    assertTrue(soFn.contains("NewEntrySafetyGate"))
     assertFalse(exitFn.contains("evaluateNewBuySafety"))
     assertFalse(exitFn.contains("NewEntrySafetyGate"))
   }

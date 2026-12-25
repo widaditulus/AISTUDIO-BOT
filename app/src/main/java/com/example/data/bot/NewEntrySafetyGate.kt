@@ -38,11 +38,11 @@ object NewEntrySafetyGate {
     )
     val api = apiBreaker.evaluate()
 
-    if (intent != Intent.NEW_BUY) {
+    if (intent == Intent.EXIT) {
       return Decision(
         allowed = true,
         reasonCode = "EXEMPT_${intent.name}",
-        reasonDetail = "Exit dan Safety Order SO2–SO4 tidak diblokir NewEntrySafetyGate.",
+        reasonDetail = "Exit tidak diblokir NewEntrySafetyGate agar perlindungan posisi tetap berjalan.",
         clock = clock,
         drawdown = drawdown,
         api = api,

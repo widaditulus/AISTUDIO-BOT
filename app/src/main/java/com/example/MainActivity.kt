@@ -621,6 +621,7 @@ fun QuantPulseApp(
       onUiDensityModeChange = { uiDensityMode = it },
       preferredAllocationPct = preferredAllocationPct,
       onPreferredAllocationPctChange = { preferredAllocationPct = it },
+      hasActiveLiveSpotPositions = uiState.botState.openPositions.any { it.isLiveOrder },
     )
   }
 

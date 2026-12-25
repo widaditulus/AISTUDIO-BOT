@@ -377,12 +377,28 @@ class Wp19PrAOrderSafetyTest {
       createdAtMillis = 1L,
       sentQuoteAmount = 100.0,
     )
+    val afterGrace = pending.createdAtMillis + PendingOrderReconciler.NOT_FOUND_GRACE_PERIOD_MS + 1_000L
+    var state = BotState(pendingOrders = listOf(pending))
+    repeat(PendingOrderReconciler.REQUIRED_CONSECUTIVE_NOT_FOUND - 1) {
+      state = PendingOrderReconciler.applyResult(
+        state = state,
+        clientOrderId = "cid-missing",
+        result = OrderReconcileResult(OrderReconcileOutcome.NOT_FOUND, message = "Binance -2013"),
+        engine = engine,
+        settings = settings,
+        nowMillis = afterGrace,
+        historyConfirmedAbsent = true,
+      )
+      assertTrue(recovery.isPairBlockedForNewEntry(state, Exchange.BINANCE, "BTC/USDT"))
+    }
     val after = PendingOrderReconciler.applyResult(
-      state = BotState(pendingOrders = listOf(pending)),
+      state = state,
       clientOrderId = "cid-missing",
       result = OrderReconcileResult(OrderReconcileOutcome.NOT_FOUND, message = "Binance -2013"),
       engine = engine,
       settings = settings,
+      nowMillis = afterGrace,
+      historyConfirmedAbsent = true,
     )
     assertTrue(after.pendingOrders.none { it.clientOrderId == "cid-missing" && it.isActive })
     assertFalse(recovery.isPairBlockedForNewEntry(after, Exchange.BINANCE, "BTC/USDT"))

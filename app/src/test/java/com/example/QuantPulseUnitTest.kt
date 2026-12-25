@@ -4670,7 +4670,7 @@ class QuantPulseUnitTest {
       com.example.data.local.ExecutionEngineMode.fromId("vps_cloud"),
     )
     assertEquals("[LOKAL HP]", com.example.data.local.ExecutionEngineMode.LOCAL_DEVICE.badgeLabel)
-    assertEquals("[MONITOR CLOUD]", com.example.data.local.ExecutionEngineMode.VPS_CLOUD.badgeLabel)
+    assertEquals("[PEMANTAUAN SAJA]", com.example.data.local.ExecutionEngineMode.VPS_CLOUD.badgeLabel)
 
     val bareIp = com.example.data.local.ExecutionEngineConfig(
       executionMode = com.example.data.local.ExecutionEngineMode.VPS_CLOUD,

@@ -639,6 +639,8 @@ class SettingsDataStore(private val context: Context) {
           put("filledCoinQty", o.filledCoinQty)
           put("filledQuoteAmount", o.filledQuoteAmount)
           put("adoptedQty", o.adoptedQty)
+          put("notFoundConfirmations", o.notFoundConfirmations)
+          put("lastNotFoundAtMillis", o.lastNotFoundAtMillis)
         },
       )
     }
@@ -691,6 +693,8 @@ class SettingsDataStore(private val context: Context) {
         filledCoinQty = o.optDouble("filledCoinQty", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
         filledQuoteAmount = o.optDouble("filledQuoteAmount", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
         adoptedQty = o.optDouble("adoptedQty", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
+        notFoundConfirmations = o.optInt("notFoundConfirmations", 0).coerceAtLeast(0),
+        lastNotFoundAtMillis = o.optLong("lastNotFoundAtMillis", 0L).coerceAtLeast(0L),
       )
     }
     return PendingOrdersDecodeResult(orders, corrupt, parseFailed = false)

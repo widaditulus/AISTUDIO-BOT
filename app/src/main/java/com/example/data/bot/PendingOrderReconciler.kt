@@ -18,6 +18,12 @@ import com.example.util.CurrencyFormatter
  */
 object PendingOrderReconciler {
 
+  /** [T2] Minimum elapsed time since order creation before NOT_FOUND may unlock entry. */
+  const val NOT_FOUND_GRACE_PERIOD_MS = 60_000L
+
+  /** [T2] Consecutive NOT_FOUND reconciliations required before unlocking entry. */
+  const val REQUIRED_CONSECUTIVE_NOT_FOUND = 3
+
   /** Exchange executed qty is cumulative per clientOrderId; same values must be a no-op. */
   fun recordPartialFill(
     state: BotState,
@@ -342,6 +348,8 @@ object PendingOrderReconciler {
     result: OrderReconcileResult,
     engine: PaperTradingBotEngine,
     settings: com.example.model.AppSettings,
+    nowMillis: Long = System.currentTimeMillis(),
+    historyConfirmedAbsent: Boolean = false,
   ): BotState {
     val pending = state.pendingOrders.firstOrNull { it.clientOrderId == clientOrderId } ?: return state
     return when (result.outcome) {
@@ -501,16 +509,59 @@ object PendingOrderReconciler {
         }
       }
 
-      OrderReconcileOutcome.NOT_FOUND -> state.copy(
-        pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId },
-      ).withLog(pending, result.message.ifBlank { "Order tidak ditemukan; blokir dibuka." }, LogStatus.CLOSED)
+      OrderReconcileOutcome.NOT_FOUND -> {
+        val nextCount = pending.notFoundConfirmations + 1
+        val effectiveNow = if (nowMillis > 0L) nowMillis else System.currentTimeMillis()
+        val elapsedMs = (effectiveNow - pending.createdAtMillis).coerceAtLeast(0L)
+        val graceMet = elapsedMs >= NOT_FOUND_GRACE_PERIOD_MS
+        val countMet = nextCount >= REQUIRED_CONSECUTIVE_NOT_FOUND
+        if (graceMet && countMet && historyConfirmedAbsent) {
+          state.copy(
+            pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId },
+          ).withLog(
+            pending,
+            result.message.ifBlank { "Order terkonfirmasi NOT_FOUND ($nextCount/$REQUIRED_CONSECUTIVE_NOT_FOUND) setelah masa tenggang & cek riwayat; blokir dibuka." },
+            LogStatus.CLOSED,
+          )
+        } else {
+          val reason = buildString {
+            append("NOT_FOUND $nextCount/$REQUIRED_CONSECUTIVE_NOT_FOUND")
+            if (!graceMet) {
+              val remainSec = ((NOT_FOUND_GRACE_PERIOD_MS - elapsedMs) / 1000L).coerceAtLeast(1L)
+              append(" · masa tenggang sisa ${remainSec}s")
+            }
+            if (!historyConfirmedAbsent) {
+              append(" · menunggu kecocokan riwayat trade/saldo bursa")
+            }
+            if (result.message.isNotBlank()) {
+              append(" (${result.message})")
+            }
+          }
+          state.copy(
+            pendingOrders = state.pendingOrders.map {
+              if (it.clientOrderId == clientOrderId) {
+                it.copy(
+                  status = PendingOrderStatus.UNCERTAIN,
+                  notFoundConfirmations = nextCount,
+                  lastNotFoundAtMillis = effectiveNow,
+                  lastMessage = reason,
+                )
+              } else {
+                it
+              }
+            },
+          ).withLog(pending, "$reason; blokir tetap aktif.", LogStatus.WARNING)
+        }
+      }
 
       OrderReconcileOutcome.UNCERTAIN -> state.copy(
         pendingOrders = state.pendingOrders.map {
           if (it.clientOrderId == clientOrderId) {
             // UNCERTAIN is retryable and must not be collapsed into permanent RECONCILE_FAILED.
+            // Reset consecutive NOT_FOUND streak because the latest check was not NOT_FOUND.
             it.copy(
               status = PendingOrderStatus.UNCERTAIN,
+              notFoundConfirmations = 0,
               lastMessage = result.message.ifBlank { "Status order belum pasti; rekonsiliasi ulang aman." },
             )
           } else {

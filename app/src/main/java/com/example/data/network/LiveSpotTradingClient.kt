@@ -641,6 +641,7 @@ class LiveSpotTradingClient(
     bestAskPrice: Double = 0.0,
     maxPriceAgeMs: Long = IndodaxMarketOrderGuard.DEFAULT_MAX_PRICE_AGE_MS,
     maxSlippagePct: Double = IndodaxMarketOrderGuard.DEFAULT_MAX_SLIPPAGE_PCT,
+    clientOrderIdOverride: String? = null,
   ): LiveOrderExecutionResult = withContext(Dispatchers.IO) {
     LiveTradingIsolationGuard.requireLiveSpot(executionMode, "POST order SELL privat")
     if (coinQuantity <= 0.0 || !coinQuantity.isFinite()) {
@@ -651,13 +652,14 @@ class LiveSpotTradingClient(
     }
     val sanitized = cleanCreds(credentials)
     when (sanitized.exchange) {
-      Exchange.BINANCE -> executeBinanceMarketOrder(sanitized, pair, isBuy = false, quoteOrCoinQty = coinQuantity, refPrice = referencePrice, feePct = feePct, taxPct = taxPct, executionMode = executionMode)
-      Exchange.HTX -> executeHtxMarketOrder(sanitized, pair, isBuy = false, quoteOrCoinQty = coinQuantity, refPrice = referencePrice, feePct = feePct, taxPct = taxPct, executionMode = executionMode)
+      Exchange.BINANCE -> executeBinanceMarketOrder(sanitized, pair, isBuy = false, quoteOrCoinQty = coinQuantity, refPrice = referencePrice, feePct = feePct, taxPct = taxPct, executionMode = executionMode, clientOrderIdOverride = clientOrderIdOverride)
+      Exchange.HTX -> executeHtxMarketOrder(sanitized, pair, isBuy = false, quoteOrCoinQty = coinQuantity, refPrice = referencePrice, feePct = feePct, taxPct = taxPct, executionMode = executionMode, clientOrderIdOverride = clientOrderIdOverride)
       Exchange.INDODAX -> executeIndodaxTradeOrder(
         sanitized, pair, isBuy = false, quoteOrCoinQty = coinQuantity, refPrice = referencePrice,
         feePct = feePct, taxPct = taxPct, executionMode = executionMode,
         referenceTimestampMs = referenceTimestampMs, bestBidPrice = bestBidPrice,
         bestAskPrice = bestAskPrice, maxPriceAgeMs = maxPriceAgeMs, maxSlippagePct = maxSlippagePct,
+        clientOrderIdOverride = clientOrderIdOverride,
       )
     }
   }
@@ -1791,46 +1793,55 @@ class LiveSpotTradingClient(
       .post(params.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
       .build()
 
-    val resp = try {
-      client.newCall(req).execute()
-    } catch (io: Exception) {
-      throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, io)
-    }
-    return resp.use { resp ->
-      val bodyStr = resp.body?.string().orEmpty()
-      if (isAmbiguousOrderOutcome(resp.code, isNetworkFailure = false)) {
-        throw AmbiguousOrderException(
-          Exchange.INDODAX,
-          pair,
-          clientOrderId,
-          java.io.IOException("HTTP ${resp.code} pada POST order Indodax"),
-        )
+    // [K2] After POST is dispatched, ANY exception other than an explicit exchange
+    // rejection MUST become AmbiguousOrderException so callers never double-buy.
+    return try {
+      client.newCall(req).execute().use { resp ->
+        val bodyStr = try {
+          resp.body?.string().orEmpty()
+        } catch (io: Exception) {
+          throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, io)
+        }
+        if (isAmbiguousOrderOutcome(resp.code, isNetworkFailure = false)) {
+          throw AmbiguousOrderException(
+            Exchange.INDODAX,
+            pair,
+            clientOrderId,
+            java.io.IOException("HTTP ${resp.code} pada POST order Indodax"),
+          )
+        }
+        if (!resp.isSuccessful) {
+          throw IllegalStateException("Order Indodax gagal (HTTP ${resp.code})")
+        }
+        val json = try {
+          JSONObject(bodyStr)
+        } catch (parseErr: Exception) {
+          throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, parseErr)
+        }
+        if (json.optInt("success", 0) != 1) {
+          throw IllegalStateException(formatIndodaxApiError(json.optString("error", "Order Spot Indodax ditolak")))
+        }
+        parseAcceptedOrderOrAmbiguous(Exchange.INDODAX, pair, clientOrderId) {
+          parseIndodaxOrderExecutionResult(
+            rawJson = bodyStr,
+            pair = pair,
+            isBuy = isBuy,
+            submittedAmount = amountVal.toDoubleOrNull() ?: quoteOrCoinQty,
+            submittedOrderPrice = effectivePriceVal,
+            refPrice = refPrice,
+            feePct = feePct,
+            taxPct = taxPct,
+            fallbackOrderId = "idx-$nonce",
+            clientOrderId = clientOrderId,
+          )
+        }
       }
-      if (!resp.isSuccessful) {
-        throw IllegalStateException("Order Indodax gagal (HTTP ${resp.code})")
-      }
-      val json = try {
-        JSONObject(bodyStr)
-      } catch (parseErr: Exception) {
-        throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, parseErr)
-      }
-      if (json.optInt("success", 0) != 1) {
-        throw IllegalStateException(formatIndodaxApiError(json.optString("error", "Order Spot Indodax ditolak")))
-      }
-      parseAcceptedOrderOrAmbiguous(Exchange.INDODAX, pair, clientOrderId) {
-        parseIndodaxOrderExecutionResult(
-          rawJson = bodyStr,
-          pair = pair,
-          isBuy = isBuy,
-          submittedAmount = amountVal.toDoubleOrNull() ?: quoteOrCoinQty,
-          submittedOrderPrice = effectivePriceVal,
-          refPrice = refPrice,
-          feePct = feePct,
-          taxPct = taxPct,
-          fallbackOrderId = "idx-$nonce",
-          clientOrderId = clientOrderId,
-        )
-      }
+    } catch (amb: AmbiguousOrderException) {
+      throw amb
+    } catch (rejected: IllegalStateException) {
+      throw rejected
+    } catch (other: Exception) {
+      throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, other)
     }
   }
 
@@ -2021,49 +2032,64 @@ class LiveSpotTradingClient(
       .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
       .build()
 
-    val resp = try {
-      client.newCall(req).execute()
-    } catch (io: Exception) {
-      throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, io)
-    }
-    val orderId = resp.use { resp ->
-      val bodyStr = resp.body?.string().orEmpty()
-      if (isAmbiguousOrderOutcome(resp.code, isNetworkFailure = false)) {
-        throw AmbiguousOrderException(
-          Exchange.HTX,
-          pair,
-          clientOrderId,
-          java.io.IOException("HTTP ${resp.code} pada POST order HTX"),
-        )
+    // [K2] After POST is dispatched, ANY exception other than an explicit exchange
+    // rejection MUST become AmbiguousOrderException so callers never double-buy.
+    val orderId = try {
+      client.newCall(req).execute().use { resp ->
+        val bodyStr = try {
+          resp.body?.string().orEmpty()
+        } catch (io: Exception) {
+          throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, io)
+        }
+        if (isAmbiguousOrderOutcome(resp.code, isNetworkFailure = false)) {
+          throw AmbiguousOrderException(
+            Exchange.HTX,
+            pair,
+            clientOrderId,
+            java.io.IOException("HTTP ${resp.code} pada POST order HTX"),
+          )
+        }
+        if (!resp.isSuccessful) {
+          throw IllegalStateException(formatHtxApiError(bodyStr, resp.code, "Order HTX gagal"))
+        }
+        val json = try {
+          JSONObject(bodyStr)
+        } catch (parseErr: Exception) {
+          throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, parseErr)
+        }
+        if (!json.optString("status").equals("ok", ignoreCase = true)) {
+          throw IllegalStateException(formatHtxApiError(bodyStr, resp.code, "Order Spot HTX ditolak"))
+        }
+        json.optString("data", clientOrderId)
       }
-      if (!resp.isSuccessful) {
-        throw IllegalStateException(formatHtxApiError(bodyStr, resp.code, "Order HTX gagal"))
-      }
-      val json = try {
-        JSONObject(bodyStr)
-      } catch (parseErr: Exception) {
-        throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, parseErr)
-      }
-      if (!json.optString("status").equals("ok", ignoreCase = true)) {
-        throw IllegalStateException(formatHtxApiError(bodyStr, resp.code, "Order Spot HTX ditolak"))
-      }
-      json.optString("data", clientOrderId)
+    } catch (amb: AmbiguousOrderException) {
+      throw amb
+    } catch (rejected: IllegalStateException) {
+      throw rejected
+    } catch (other: Exception) {
+      throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, other)
     }
 
-    // Read actual filled amounts via read-only order status endpoint (with graceful fallback)
-    val fillJson = fetchHtxOrderDetailsJson(credentials, orderId)
-    val submittedNumeric = formattedOrderAmount.toDoubleOrNull() ?: if (isBuy) quoteOrCoinQty else safeSellQty
-    return parseAcceptedOrderOrAmbiguous(Exchange.HTX, pair, clientOrderId) {
-      parseHtxOrderExecutionResult(
-        orderDetailJson = fillJson,
-        pair = pair,
-        isBuy = isBuy,
-        orderId = orderId,
-        submittedAmount = submittedNumeric,
-        refPrice = refPrice,
-        feePct = feePct,
-        taxPct = taxPct,
-      ).copy(clientOrderId = clientOrderId)
+    // Read actual filled amounts via read-only order status endpoint (with ambiguous guard after POST)
+    return try {
+      val fillJson = fetchHtxOrderDetailsJson(credentials, orderId)
+      val submittedNumeric = formattedOrderAmount.toDoubleOrNull() ?: if (isBuy) quoteOrCoinQty else safeSellQty
+      parseAcceptedOrderOrAmbiguous(Exchange.HTX, pair, clientOrderId) {
+        parseHtxOrderExecutionResult(
+          orderDetailJson = fillJson,
+          pair = pair,
+          isBuy = isBuy,
+          orderId = orderId,
+          submittedAmount = submittedNumeric,
+          refPrice = refPrice,
+          feePct = feePct,
+          taxPct = taxPct,
+        ).copy(clientOrderId = clientOrderId)
+      }
+    } catch (amb: AmbiguousOrderException) {
+      throw amb
+    } catch (other: Exception) {
+      throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, other)
     }
   }
 

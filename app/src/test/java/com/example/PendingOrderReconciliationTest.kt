@@ -123,16 +123,33 @@ class PendingOrderReconciliationTest {
 
   @Test
   fun reconcileNotFound_unblocksPair() {
-    val state = BotState(
+    val pending = pendingBuy()
+    val afterGraceMs = pending.createdAtMillis + PendingOrderReconciler.NOT_FOUND_GRACE_PERIOD_MS + 1_000L
+    var state = BotState(
       executionMode = BotExecutionMode.LIVE_SPOT_TRADE_ONLY,
-      pendingOrders = listOf(pendingBuy()),
+      pendingOrders = listOf(pending),
     )
+    // First two NOT_FOUND responses must keep the pair blocked (T2).
+    repeat(PendingOrderReconciler.REQUIRED_CONSECUTIVE_NOT_FOUND - 1) {
+      state = PendingOrderReconciler.applyResult(
+        state = state,
+        clientOrderId = "qp-pending-1",
+        result = OrderReconcileResult(OrderReconcileOutcome.NOT_FOUND, message = "not found"),
+        engine = engine,
+        settings = settings,
+        nowMillis = afterGraceMs,
+        historyConfirmedAbsent = true,
+      )
+      assertTrue(state.pendingOrders.any { it.isActive })
+    }
     val cleared = PendingOrderReconciler.applyResult(
       state = state,
       clientOrderId = "qp-pending-1",
       result = OrderReconcileResult(OrderReconcileOutcome.NOT_FOUND, message = "not found"),
       engine = engine,
       settings = settings,
+      nowMillis = afterGraceMs,
+      historyConfirmedAbsent = true,
     )
     assertTrue(cleared.pendingOrders.isEmpty())
     assertEquals(

@@ -71,3 +71,68 @@ suspend fun persistLiveSellOutcome(
     save = save,
   )
 }
+
+/** [K1] Result of durably recording order intent (`SUBMITTING`) BEFORE sending HTTP POST. */
+data class OrderIntentPersistResult(
+  val allowedToPost: Boolean,
+  val state: BotState,
+  val pendingOrder: PendingOrder,
+  val rejectReason: String? = null,
+)
+
+/**
+ * [K1] Fail-closed pre-POST persistence: marks `PendingOrder(status = SUBMITTING)` and
+ * writes it synchronously via [save]. If the slot is locked OR local persistence fails,
+ * returns `allowedToPost = false` so the caller MUST abort without sending the HTTP POST.
+ */
+suspend fun persistOrderIntentBeforePost(
+  state: BotState,
+  pendingOrder: PendingOrder,
+  save: suspend (BotState) -> Boolean,
+): OrderIntentPersistResult {
+  val intentPending = pendingOrder.copy(
+    status = PendingOrderStatus.SUBMITTING,
+    lastMessage = "Niat order disimpan sebelum POST dikirim ke bursa.",
+  )
+  val marked = PendingOrderReconciler.markPending(state = state, pending = intentPending)
+  val lockedIn = marked.pendingOrders.any {
+    it.clientOrderId == intentPending.clientOrderId && it.status == PendingOrderStatus.SUBMITTING
+  }
+  if (!lockedIn) {
+    return OrderIntentPersistResult(
+      allowedToPost = false,
+      state = state,
+      pendingOrder = intentPending,
+      rejectReason = "Slot order ${intentPending.pair} ${intentPending.side} sedang terkunci oleh order tertunda lain.",
+    )
+  }
+  val persisted = try {
+    save(marked)
+  } catch (_: Exception) {
+    false
+  }
+  if (!persisted) {
+    return OrderIntentPersistResult(
+      allowedToPost = false,
+      state = state,
+      pendingOrder = intentPending,
+      rejectReason = "Gagal menyimpan niat order SUBMITTING secara lokal; POST dibatalkan demi keamanan.",
+    )
+  }
+  return OrderIntentPersistResult(
+    allowedToPost = true,
+    state = marked,
+    pendingOrder = intentPending,
+  )
+}
+
+/**
+ * [K1] Clears a `SUBMITTING` marker ONLY when the exchange explicitly rejected the order
+ * (never for network drops, timeouts, or ambiguous responses).
+ */
+fun clearSubmittingOrder(
+  state: BotState,
+  clientOrderId: String,
+): BotState = state.copy(
+  pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId },
+)

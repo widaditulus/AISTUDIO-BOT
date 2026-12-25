@@ -11,6 +11,8 @@ object LiveGuardAlertPolicy {
   const val CHANNEL_ID = "quantpulse_live_guard"
   const val CHANNEL_NAME = "QuantPulse Live Guard"
   const val THROTTLE_MS = 5L * 60_000L
+  /** [T3] Delay threshold before alerting that position-exit heartbeat is stale. */
+  const val HEARTBEAT_STALE_THRESHOLD_MS = 3L * 60_000L
 
   enum class Reason {
     CLOCK_DRIFT_EXCEEDED,
@@ -18,6 +20,7 @@ object LiveGuardAlertPolicy {
     POSITION_MISMATCH,
     ORPHAN_HOLDING,
     UNEXPECTED_STOP,
+    HEARTBEAT_STALE,
   }
 
   data class Decision(
@@ -26,6 +29,15 @@ object LiveGuardAlertPolicy {
     val title: String,
     val body: String,
   )
+
+  fun isHeartbeatStale(
+    lastHeartbeatAtMillis: Long,
+    nowMillis: Long,
+    maxDelayMs: Long = HEARTBEAT_STALE_THRESHOLD_MS,
+  ): Boolean {
+    if (lastHeartbeatAtMillis <= 0L) return false
+    return (nowMillis - lastHeartbeatAtMillis) >= maxDelayMs
+  }
 
   fun evaluate(
     executionMode: BotExecutionMode,
@@ -49,12 +61,14 @@ object LiveGuardAlertPolicy {
     Reason.CLOCK_DRIFT_EXCEEDED ->
       "Selisih jam server bursa melebihi batas. Entry BUY baru ditahan; exit tetap berjalan."
     Reason.DAILY_DRAWDOWN_BREAKER ->
-      "Drawdown harian mencapai batas. Entry BUY baru ditahan; exit dan SO2–SO4 tetap berjalan."
+      "Drawdown harian mencapai batas. Entry BUY baru dan SO2–SO4 ditahan; exit tetap berjalan."
     Reason.POSITION_MISMATCH ->
       "Posisi lokal tidak cocok dengan saldo bursa. Rekonsiliasi manual diperlukan."
     Reason.ORPHAN_HOLDING ->
       "Ada saldo yatim (ORPHAN_HOLDING) di bursa tanpa posisi lokal. Tidak dijual otomatis."
     Reason.UNEXPECTED_STOP ->
       "Layanan bot berhenti tak terduga. Posisi tidak terlindungi sampai aplikasi dibuka kembali."
+    Reason.HEARTBEAT_STALE ->
+      "Heartbeat evaluasi posisi terlambat signifikan (kemungkinan Android Doze / optimasi baterai). Buka aplikasi untuk memastikan exit & NO_LOSS_SELL tetap berjalan."
   }
 }

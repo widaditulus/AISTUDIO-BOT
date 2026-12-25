@@ -196,6 +196,7 @@ fun SettingsModalSheet(
   onUiDensityModeChange: (UiDensityMode) -> Unit = {},
   preferredAllocationPct: Int = 90,
   onPreferredAllocationPctChange: (Int) -> Unit = {},
+  hasActiveLiveSpotPositions: Boolean = false,
 ) {
   val context = LocalContext.current
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -500,7 +501,12 @@ fun SettingsModalSheet(
             isSyncingFees = isSyncingFees,
             liveApiStatusByExchange = liveApiStatusByExchange,
             cardPadding = cardPadding,
-            onSelectExecutionMode = { selectedExecutionMode = it },
+            hasActiveLiveSpotPositions = hasActiveLiveSpotPositions,
+            onSelectExecutionMode = { mode ->
+              if (mode != ExecutionEngineMode.VPS_CLOUD || ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)) {
+                selectedExecutionMode = mode
+              }
+            },
             onVpsUrlChange = { customVpsUrl = it },
             onApiTokenChange = { apiToken = it },
             onToggleShowApiToken = { showApiToken = !showApiToken },
@@ -989,6 +995,7 @@ private fun SettingsExchangeApiTabContent(
   isSyncingFees: Boolean,
   liveApiStatusByExchange: Map<Exchange, LiveApiConnectionStatus>,
   cardPadding: androidx.compose.ui.unit.Dp,
+  hasActiveLiveSpotPositions: Boolean = false,
   onSelectExecutionMode: (ExecutionEngineMode) -> Unit,
   onVpsUrlChange: (String) -> Unit,
   onApiTokenChange: (String) -> Unit,
@@ -1072,10 +1079,11 @@ private fun SettingsExchangeApiTabContent(
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       Text("Mode Mesin Bot (Execution Engine)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
-      Text("Pilih eksekusi langsung di HP atau server VPS Python FastAPI 24/7.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+      Text("Pilih eksekusi lokal di HP atau Mode VPS (Pemantauan Saja — tanpa eksekusi live).", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
       ExecutionEngineMode.entries.forEach { mode ->
         val isSelected = selectedExecutionMode == mode
+        val isDisabled = mode == ExecutionEngineMode.VPS_CLOUD && !ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)
         val accent = if (mode == ExecutionEngineMode.VPS_CLOUD) Ema21Cyan else BullishEmerald
         Row(
           modifier = Modifier
@@ -1083,7 +1091,7 @@ private fun SettingsExchangeApiTabContent(
             .clip(RoundedCornerShape(10.dp))
             .background(if (isSelected) accent.copy(alpha = 0.12f) else CardSurface)
             .border(1.dp, if (isSelected) accent else BorderSubtle, RoundedCornerShape(10.dp))
-            .clickable { onSelectExecutionMode(mode) }
+            .clickable(enabled = !isDisabled) { onSelectExecutionMode(mode) }
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .minimumInteractiveComponentSize()
             .testTag("execution_mode_${mode.id}"),
@@ -1092,23 +1100,31 @@ private fun SettingsExchangeApiTabContent(
         ) {
           RadioButton(
             selected = isSelected,
+            enabled = !isDisabled,
             onClick = { onSelectExecutionMode(mode) },
             colors = RadioButtonDefaults.colors(selectedColor = accent, unselectedColor = TextMuted),
           )
           Icon(
             imageVector = if (mode == ExecutionEngineMode.VPS_CLOUD) Icons.Default.CloudQueue else Icons.Default.PhoneAndroid,
             contentDescription = mode.titleId,
-            tint = if (isSelected) accent else TextSecondary,
+            tint = if (isDisabled) TextMuted else if (isSelected) accent else TextSecondary,
             modifier = Modifier.size(20.dp),
           )
           Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(mode.titleId, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
-              Box(modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(accent.copy(alpha = 0.18f)).padding(horizontal = 5.dp, vertical = 1.dp)) {
-                Text(mode.badgeLabel, style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold), color = accent)
+              Text(mode.titleId, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = if (isDisabled) TextMuted else TextPrimary)
+              Box(modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(accent.copy(alpha = if (isDisabled) 0.08f else 0.18f)).padding(horizontal = 5.dp, vertical = 1.dp)) {
+                Text(mode.badgeLabel, style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold), color = if (isDisabled) TextMuted else accent)
               }
             }
             Text(mode.descriptionId, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+            if (isDisabled) {
+              Text(
+                ExecutionEngineMode.VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG,
+                style = MaterialTheme.typography.bodySmall,
+                color = AmberSignal,
+              )
+            }
           }
         }
       }

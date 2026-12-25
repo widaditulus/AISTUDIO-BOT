@@ -30,7 +30,7 @@ class HeaderBadgePolicyTest {
   @Test
   fun engineAndConnectionInfoStaySecondary() {
     assertEquals("Lokal HP", HeaderBadgePolicy.engineLabel(isVpsCloud = false))
-    assertEquals("Cloud", HeaderBadgePolicy.engineLabel(isVpsCloud = true))
+    assertEquals("VPS · Pantau", HeaderBadgePolicy.engineLabel(isVpsCloud = true))
     assertEquals("• 18:52 WIB", HeaderBadgePolicy.connectionLabel(isOnline = true, updatedWib = "18:52 WIB"))
     assertEquals("Offline", HeaderBadgePolicy.connectionLabel(isOnline = false, updatedWib = "18:52 WIB"))
     assertTrue(HeaderBadgePolicy.MODE_FONT_SP > HeaderBadgePolicy.SECONDARY_FONT_SP)

@@ -30,14 +30,17 @@ import kotlinx.coroutines.launch
 
 /**
  * Persistent Foreground Service (foregroundServiceType="specialUse" on Android 14+).
- * specialUse avoids the dataSync 6-hour cap, but Android/OEM may still kill the
- * process under battery or memory pressure: the app never claims guaranteed 24/7,
- * and positions can be unprotected until the user reopens it.
+ * specialUse avoids the dataSync 6-hour cap, but Android Doze, Standby Buckets, or OEM
+ * battery savers may still throttle timers or kill the process: the app never claims
+ * guaranteed 24/7 execution, and positions can be unprotected until the user reopens it.
+ * [T3] A lightweight 60s heartbeat watchdog warns via LiveGuardAlertNotifier when
+ * live position-exit evaluation falls behind [LiveGuardAlertPolicy.HEARTBEAT_STALE_THRESHOLD_MS].
  */
 class BotTradingForegroundService : Service() {
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private var observerJob: Job? = null
+  private var heartbeatWatchdogJob: Job? = null
   private var lastNotificationSignature: String? = null
 
   override fun onCreate() {
@@ -88,7 +91,8 @@ class BotTradingForegroundService : Service() {
     if (observerJob == null) {
       observerJob = serviceScope.launch {
         viewModel.uiState.collectLatest { state ->
-          if (state.isRuntimeHydrated && !state.botState.isRunning) {
+          val hasLivePositions = state.botState.openPositions.any { it.isLiveOrder }
+          if (state.isRuntimeHydrated && !state.botState.isRunning && !hasLivePositions) {
             ServiceCompat.stopForeground(
               this@BotTradingForegroundService,
               ServiceCompat.STOP_FOREGROUND_REMOVE,
@@ -101,6 +105,29 @@ class BotTradingForegroundService : Service() {
             lastNotificationSignature = signature
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             nm?.notify(NOTIFICATION_ID, buildNotification(state))
+          }
+        }
+      }
+    }
+    if (heartbeatWatchdogJob == null) {
+      heartbeatWatchdogJob = serviceScope.launch {
+        while (true) {
+          kotlinx.coroutines.delay(HEARTBEAT_CHECK_INTERVAL_MS)
+          val snapshotState = viewModel.uiState.value
+          val hasLiveOpen = snapshotState.botState.openPositions.any { it.isLiveOrder }
+          if (snapshotState.botState.isRunning && hasLiveOpen) {
+            val lastBeat = viewModel.lastPositionEvalHeartbeatMillis
+            val now = System.currentTimeMillis()
+            if (LiveGuardAlertPolicy.isHeartbeatStale(lastBeat, now)) {
+              val lagSec = ((now - lastBeat) / 1000L).coerceAtLeast(1L)
+              LiveGuardAlertNotifier.dispatchIfEligible(
+                context = this@BotTradingForegroundService,
+                executionMode = snapshotState.botState.executionMode,
+                reason = LiveGuardAlertPolicy.Reason.HEARTBEAT_STALE,
+                detail = "Heartbeat evaluasi posisi terlambat ${lagSec}s (batas ${LiveGuardAlertPolicy.HEARTBEAT_STALE_THRESHOLD_MS / 1000L}s). " +
+                  "Periksa koneksi & optimasi baterai Android (Doze).",
+              )
+            }
           }
         }
       }
@@ -130,6 +157,7 @@ class BotTradingForegroundService : Service() {
   }
 
   override fun onDestroy() {
+    heartbeatWatchdogJob?.cancel()
     observerJob?.cancel()
     serviceScope.cancel()
     super.onDestroy()
@@ -227,6 +255,7 @@ class BotTradingForegroundService : Service() {
     private const val TAG = "BotTradingFgService"
     const val CHANNEL_ID = "quantpulse_bot_runtime"
     const val NOTIFICATION_ID = 4201
+    const val HEARTBEAT_CHECK_INTERVAL_MS = 60_000L
     const val ACTION_START_OR_SYNC = "com.example.action.START_OR_SYNC_BOT"
     const val ACTION_STOP_BOT = "com.example.action.STOP_BOT"
 

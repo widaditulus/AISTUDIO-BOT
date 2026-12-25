@@ -38,19 +38,10 @@ from backend.engine.structural_4h import (
     AsyncStructural4hDetector,
     Candle4h,
     PairLockRegistry,
-    Structural4hClassification,
     Structural4hEvaluation,
-    async_retry_with_backoff,
 )
 from backend.engine.profit_guard_executor import (
     CapitalExposureGovernor,
-    DEFAULT_CONSECUTIVE_LOSS_LIMIT,
-    DEFAULT_DAILY_LOSS_PCT,
-    DEFAULT_DCA_TRIGGER_DROP_PCT,
-    DEFAULT_INDODAX_SL_PCT,
-    DEFAULT_INDODAX_TP_PCT,
-    DEFAULT_INDODAX_TRAILING_PULLBACK_PCT,
-    DEFAULT_LOSS_COOLDOWN_MINUTES,
     ProfitGuardExecutor,
     SellGateDecision,
     TrancheFill,
@@ -66,7 +57,6 @@ from backend.api.telemetry_schema import (
     build_dashboard_telemetry,
     build_position_telemetry,
     build_structural_4h_telemetry,
-    build_tier_alarms,
 )
 
 try:
@@ -787,10 +777,15 @@ class SignalAuditLedger:
         if pair:
             clauses.append("pair = ?")
             params.append(pair.upper())
+        # Bandit B608 note: `clauses` contains only fixed literal column predicates;
+        # all user-supplied values (`exchange`, `pair`, `limit`) are bound via `?`.
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute(f"SELECT * FROM signal_history {where} ORDER BY created_at DESC LIMIT ?", (*params, limit))
+            cur.execute(
+                f"SELECT * FROM signal_history {where} ORDER BY created_at DESC LIMIT ?",  # nosec B608
+                (*params, limit),
+            )
             return [dict(r) for r in cur.fetchall()]
 
     def aggregate_live_stats_by_strategy(self, exchange: str, pair: str) -> Dict[str, Dict[str, Any]]:
@@ -1327,6 +1322,10 @@ class LiveSpotResetForbidden(ValueError):
     """Simulation reset is forbidden while execution_mode == live_spot."""
 
 
+class LiveSpotCloseForbidden(ValueError):
+    """[K4] Backend close-position is forbidden for live_spot cycles until a live adapter exists."""
+
+
 class VpsStateStore:
     """
     [FIX: AUDIT-4] ACID SQLite WAL state store persisting open cycles, tranches,
@@ -1347,10 +1346,21 @@ class VpsStateStore:
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
+    _ALLOWED_MIGRATION_TABLES = frozenset({"recovery_cycles", "idempotent_orders", "closed_trades", "execution_logs"})
+    _ALLOWED_MIGRATION_COLUMNS = frozenset({"execution_mode"})
+    _ALLOWED_MIGRATION_TYPES = frozenset({"TEXT NOT NULL DEFAULT 'paper'"})
+
     def _ensure_column(self, table: str, column: str, ddl_type: str) -> None:
-        cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        # Strict allowlist: internal schema migrations never accept external input.
+        if (
+            table not in self._ALLOWED_MIGRATION_TABLES
+            or column not in self._ALLOWED_MIGRATION_COLUMNS
+            or ddl_type not in self._ALLOWED_MIGRATION_TYPES
+        ):
+            raise ValueError(f"Unsupported schema migration target: {table}.{column} ({ddl_type})")
+        cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}  # nosec B608
         if column not in cols:
-            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")  # nosec B608
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -2093,6 +2103,36 @@ class VpsBotRuntime:
             self.execution_logs = ([log_entry] + self.execution_logs)[:60]
             return fill, "OK"
 
+    def close_position_atomic(
+        self,
+        cycle_id: str,
+        best_bid_price: float,
+        trigger_reason: str = "MANUAL_OVERRIDE",
+        now_ms: Optional[int] = None,
+    ) -> SellGateDecision:
+        """
+        [K4] Public backend close-position entry point.
+        Explicitly refuses `live_spot` cycles until a real exchange adapter exists
+        and never trusts client-supplied `best_bid_price` for live funds.
+        """
+        with self._lock:
+            cycle = self.cycles.get(cycle_id)
+            if cycle is None:
+                raise KeyError(f"Cycle {cycle_id} not found")
+            cycle_mode = self.cycle_modes.get(cycle_id, self.execution_mode)
+            if cycle_mode == "live_spot":
+                raise LiveSpotCloseForbidden(
+                    "Penutupan posisi live_spot di backend ditolak: adaptor bursa live belum tersedia. "
+                    "Gunakan aplikasi Android lokal untuk menutup posisi live."
+                )
+        return self.process_tick_or_attempt_sell_atomic(
+            cycle_id=cycle_id,
+            best_bid_price=best_bid_price,
+            force_exit_requested=True,
+            trigger_reason=trigger_reason,
+            now_ms=now_ms,
+        )
+
     def process_tick_or_attempt_sell_atomic(
         self,
         cycle_id: str,
@@ -2101,47 +2141,56 @@ class VpsBotRuntime:
         trigger_reason: str = "PROFIT_FLOOR_EXIT",
         now_ms: Optional[int] = None,
     ) -> SellGateDecision:
-        """[FIX: AUDIT-2 / AUDIT-4] Evaluates tick or forced exit strictly via NO_LOSS_SELL & persists atomically."""
+        """[FIX: AUDIT-2 / AUDIT-4 / T4] Evaluates tick or forced exit on a staged copy and commits before publishing."""
         with self._lock:
             cycle = self.cycles.get(cycle_id)
             if cycle is None:
                 raise KeyError(f"Cycle {cycle_id} not found")
             cycle_mode = self.cycle_modes.get(cycle_id, self.execution_mode)
             is_live = cycle_mode == "live_spot"
-            target_stats = self._active_stats_dict(cycle_mode)
 
+            # [T4] Mutate a deep copy first; publish to memory only after SQLite commit succeeds.
+            staged_cycle = copy.deepcopy(cycle)
             if force_exit_requested:
-                decision = _PROFIT_GUARD.attempt_forced_exit(cycle, best_bid_price, trigger_reason=trigger_reason)
+                decision = _PROFIT_GUARD.attempt_forced_exit(staged_cycle, best_bid_price, trigger_reason=trigger_reason)
             else:
                 decision = _PROFIT_GUARD.process_market_tick(
-                    cycle,
+                    staged_cycle,
                     best_bid_price,
                     force_exit_requested=False,
                     trigger_reason=trigger_reason,
                     configured_trailing_pullback_pct=self.config.get("trailing_pullback_percent"),
                 )
 
+            next_wallets = dict(self.wallets)
+            next_stats = dict(self.stats)
+            next_live_stats = dict(self.live_stats)
+            staged_target_stats = next_live_stats if is_live else next_stats
+            next_cooldown = dict(self.cooldown_until_ms)
+            next_closed_trades = list(self.closed_trades)
+            next_execution_logs = list(self.execution_logs)
+
             closed_record: Optional[Dict[str, Any]] = None
             log_entry: Optional[Dict[str, Any]] = None
 
-            if decision.allowed and cycle.closed:
-                wallet_key = "idr_available" if cycle.quote_currency == "IDR" else "usdt_available"
-                pnl_key = "realized_net_pnl_idr" if cycle.quote_currency == "IDR" else "realized_net_pnl_usdt"
-                fee_key = "total_fees_taxes_idr" if cycle.quote_currency == "IDR" else "total_fees_taxes_usdt"
-                self.wallets[wallet_key] = float(
-                    _d(self.wallets.get(wallet_key, 0.0)) + _d(decision.estimated_net_proceeds_quote)
+            if decision.allowed and staged_cycle.closed:
+                wallet_key = "idr_available" if staged_cycle.quote_currency == "IDR" else "usdt_available"
+                pnl_key = "realized_net_pnl_idr" if staged_cycle.quote_currency == "IDR" else "realized_net_pnl_usdt"
+                fee_key = "total_fees_taxes_idr" if staged_cycle.quote_currency == "IDR" else "total_fees_taxes_usdt"
+                next_wallets[wallet_key] = float(
+                    _d(next_wallets.get(wallet_key, 0.0)) + _d(decision.estimated_net_proceeds_quote)
                 )
-                target_stats[pnl_key] = float(
-                    _d(target_stats.get(pnl_key, 0.0)) + _d(decision.projected_net_pnl_quote)
+                staged_target_stats[pnl_key] = float(
+                    _d(staged_target_stats.get(pnl_key, 0.0)) + _d(decision.projected_net_pnl_quote)
                 )
-                target_stats[fee_key] = float(
-                    _d(target_stats.get(fee_key, 0.0))
+                staged_target_stats[fee_key] = float(
+                    _d(staged_target_stats.get(fee_key, 0.0))
                     + _d(decision.estimated_exit_fee_quote)
                     + _d(decision.estimated_exit_tax_quote)
                 )
-                target_stats["total_trades_closed"] = int(target_stats.get("total_trades_closed", 0)) + 1
+                staged_target_stats["total_trades_closed"] = int(staged_target_stats.get("total_trades_closed", 0)) + 1
                 if decision.projected_net_pnl_quote > 0:
-                    target_stats["total_wins"] = int(target_stats.get("total_wins", 0)) + 1
+                    staged_target_stats["total_wins"] = int(staged_target_stats.get("total_wins", 0)) + 1
 
                 ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
                 cooldown_sec = (
@@ -2149,23 +2198,23 @@ class VpsBotRuntime:
                     if decision.projected_net_pnl_quote >= 0
                     else _EXPOSURE_GOVERNOR.aggressive_cooldown_sec
                 )
-                self.cooldown_until_ms[f"{cycle.exchange}|{cycle.pair}"] = ts_ms + int(cooldown_sec * 1000)
+                next_cooldown[f"{staged_cycle.exchange}|{staged_cycle.pair}"] = ts_ms + int(cooldown_sec * 1000)
 
                 closed_record = _sanitize_json_tree(
                     {
-                        "id": f"vps-trade-{cycle.cycle_id}",
-                        "exchange": cycle.exchange,
-                        "pair": cycle.pair,
+                        "id": f"vps-trade-{staged_cycle.cycle_id}",
+                        "exchange": staged_cycle.exchange,
+                        "pair": staged_cycle.pair,
                         "strategy": self.config.get("strategy", "momentum_impulse"),
                         "entry_price": decision.avg_entry_price,
                         "exit_price": decision.best_bid_price,
-                        "coin_qty": cycle.total_coin_qty,
+                        "coin_qty": staged_cycle.total_coin_qty,
                         "capital_allocated": decision.total_invested_capital_quote,
                         "gross_proceeds": decision.estimated_gross_proceeds_quote,
-                        "entry_fee_tax": cycle.total_entry_fees_taxes_quote,
+                        "entry_fee_tax": staged_cycle.total_entry_fees_taxes_quote,
                         "exit_fee_tax": decision.estimated_exit_fee_quote + decision.estimated_exit_tax_quote,
-                        "total_fee_tax": cycle.total_entry_fees_taxes_quote + decision.estimated_exit_fee_quote + decision.estimated_exit_tax_quote,
-                        "gross_pnl_value": decision.estimated_gross_proceeds_quote - (decision.total_invested_capital_quote - cycle.total_entry_fees_taxes_quote),
+                        "total_fee_tax": staged_cycle.total_entry_fees_taxes_quote + decision.estimated_exit_fee_quote + decision.estimated_exit_tax_quote,
+                        "gross_pnl_value": decision.estimated_gross_proceeds_quote - (decision.total_invested_capital_quote - staged_cycle.total_entry_fees_taxes_quote),
                         "net_pnl_value": decision.projected_net_pnl_quote,
                         "net_pnl_pct": round(decision.projected_net_pnl_pct, 4),
                         "exit_reason": decision.action_code,
@@ -2173,14 +2222,14 @@ class VpsBotRuntime:
                         "closed_at_label": time.strftime("%H:%M:%S UTC", time.gmtime(ts_ms / 1000.0)),
                         "closed_at_millis": ts_ms,
                         "is_live_order": is_live,
-                        "quote_currency": cycle.quote_currency,
-                        "order_id": cycle.cycle_id,
+                        "quote_currency": staged_cycle.quote_currency,
+                        "order_id": staged_cycle.cycle_id,
                     }
                 )
-                self.closed_trades = ([closed_record] + self.closed_trades)[:100]
+                next_closed_trades = ([closed_record] + next_closed_trades)[:100]
                 log_entry = self._build_log_entry(
-                    cycle.exchange,
-                    cycle.pair,
+                    staged_cycle.exchange,
+                    staged_cycle.pair,
                     decision.action_code,
                     decision.reason,
                     decision.best_bid_price,
@@ -2189,26 +2238,41 @@ class VpsBotRuntime:
                     tax_amount=decision.estimated_exit_tax_quote,
                     is_live_order=is_live,
                 )
-                self.execution_logs = ([log_entry] + self.execution_logs)[:60]
+                next_execution_logs = ([log_entry] + next_execution_logs)[:60]
             elif decision.action_code == "SELL_BLOCKED_BELOW_NET_BEP":
                 log_entry = self._build_log_entry(
-                    cycle.exchange,
-                    cycle.pair,
+                    staged_cycle.exchange,
+                    staged_cycle.pair,
                     "SELL_BLOCKED_BELOW_NET_BEP",
                     decision.reason,
                     decision.best_bid_price,
                     "WARNING",
                     is_live_order=is_live,
                 )
-                self.execution_logs = ([log_entry] + self.execution_logs)[:60]
+                next_execution_logs = ([log_entry] + next_execution_logs)[:60]
+
+            next_meta = self._meta_snapshot_dict()
+            next_meta["wallets"] = next_wallets
+            next_meta["stats"] = next_stats
+            next_meta["live_stats"] = next_live_stats
+            next_meta["cooldown_until_ms"] = next_cooldown
 
             self._store.commit_atomic(
-                cycle=cycle,
+                cycle=staged_cycle,
                 execution_mode=cycle_mode,
-                meta_items=self._meta_snapshot_dict(),
+                meta_items=next_meta,
                 closed_trade=closed_record,
                 execution_log=log_entry,
             )
+
+            # Publish staged state to memory only after durable commit succeeded.
+            cycle.__dict__.update(staged_cycle.__dict__)
+            self.wallets = next_wallets
+            self.stats = next_stats
+            self.live_stats = next_live_stats
+            self.cooldown_until_ms = next_cooldown
+            self.closed_trades = next_closed_trades
+            self.execution_logs = next_execution_logs
             return decision
 
     def record_heartbeat_error(self, exc: BaseException) -> None:
@@ -2460,13 +2524,25 @@ MAX_REQUEST_BODY_BYTES = 2_000_000
 
 
 class AuthRateLimiter:
-    """Small thread-safe sliding-window limiter for token authentication."""
+    """Small thread-safe sliding-window limiter for failed token authentication attempts per IP."""
 
     def __init__(self, max_attempts: int = 30, window_sec: float = 60.0) -> None:
         self.max_attempts = max(1, int(max_attempts))
         self.window_sec = max(1.0, float(window_sec))
         self._events: Dict[str, List[float]] = {}
         self._lock = threading.Lock()
+
+    def is_blocked(self, key: str, now_sec: float) -> Tuple[bool, float]:
+        with self._lock:
+            stamps = [t for t in self._events.get(key, []) if now_sec - t < self.window_sec]
+            self._events[key] = stamps
+            if len(stamps) >= self.max_attempts:
+                retry_after = max(0.0, self.window_sec - (now_sec - stamps[0]))
+                return True, retry_after
+            return False, 0.0
+
+    def record_failure(self, key: str, now_sec: float) -> Tuple[bool, float]:
+        return self.check_and_record(key, now_sec)
 
     def check_and_record(self, key: str, now_sec: float) -> Tuple[bool, float]:
         with self._lock:
@@ -2491,6 +2567,35 @@ def check_api_token_status(x_api_token: Optional[str]) -> Tuple[bool, int, str]:
     if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         return False, 401, "Invalid X-API-Token"
     return True, 200, "OK"
+
+
+def verify_api_token_for_ip(
+    x_api_token: Optional[str],
+    client_ip: str = "unknown",
+    limiter: Optional[AuthRateLimiter] = None,
+    now_sec: Optional[float] = None,
+) -> Tuple[bool, int, str, float]:
+    """
+    [T5] Tracks only FAILED auth attempts per client IP.
+    A valid owner token checked via constant-time compare is never locked out with HTTP 429.
+    """
+    ok, status_code, detail = check_api_token_status(x_api_token)
+    if ok:
+        return True, 200, "OK", 0.0
+    if status_code == 503:
+        return False, 503, detail, 0.0
+    active_limiter = limiter or _AUTH_RATE_LIMITER
+    ts = time.monotonic() if now_sec is None else now_sec
+    key = (client_ip or "unknown").strip() or "unknown"
+    allowed, retry_after = active_limiter.record_failure(key, ts)
+    if not allowed:
+        return (
+            False,
+            429,
+            f"Terlalu banyak percobaan autentikasi gagal. Coba lagi {retry_after:.0f} detik.",
+            retry_after,
+        )
+    return False, 401, detail, 0.0
 
 
 # =============================================================================
@@ -2555,17 +2660,18 @@ if HAS_FASTAPI:
                 )
         return await call_next(request)
 
-    def _verify_api_token(x_api_token: Optional[str]) -> None:
-        allowed, retry_after = _AUTH_RATE_LIMITER.check_and_record("api-token", time.monotonic())
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=f"Terlalu banyak percobaan autentikasi. Coba lagi {retry_after:.0f} detik.",
-                headers={"Retry-After": str(int(retry_after) + 1)},
-            )
-        ok, status_code, detail = check_api_token_status(x_api_token)
+    def _client_ip_from_request(request: Request) -> str:
+        return request.client.host if request.client and request.client.host else "unknown"
+
+    def _verify_api_token(x_api_token: Optional[str], request: Request) -> None:
+        ok, status_code, detail, retry_after = verify_api_token_for_ip(
+            x_api_token,
+            client_ip=_client_ip_from_request(request),
+            limiter=_AUTH_RATE_LIMITER,
+        )
         if not ok:
-            raise HTTPException(status_code=status_code, detail=detail)
+            headers = {"Retry-After": str(int(retry_after) + 1)} if status_code == 429 else None
+            raise HTTPException(status_code=status_code, detail=detail, headers=headers)
 
     @app.get("/health")
     async def health() -> Dict[str, Any]:
@@ -2585,22 +2691,24 @@ if HAS_FASTAPI:
 
     @app.get("/api/v1/signals/history")
     async def get_signal_history(
+        request: Request,
         exchange: Optional[str] = None,
         pair: Optional[str] = None,
         limit: int = 50,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         safe_limit = max(1, min(500, int(limit)))
         rows = await asyncio.to_thread(_DEFAULT_LEDGER.get_history, exchange=exchange, pair=pair, limit=safe_limit)
         return _sanitize_json_tree({"count": len(rows), "signals": rows})
 
     @app.post("/api/v1/analyze")
     async def analyze_endpoint(
+        request: Request,
         req: AnalyzeRequestDto,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             to_c = lambda lst: [OhlcvCandle(c.timestamp_ms, c.open, c.high, c.low, c.close, c.volume) for c in lst]
             async with _PAIR_LOCKS.async_lock(req.exchange, req.pair):
@@ -2648,10 +2756,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/v1/structural-4h")
     async def evaluate_structural_4h_endpoint(
+        request: Request,
         req: Structural4hRequestDto,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             to_c = lambda lst: [OhlcvCandle(c.timestamp_ms, c.open, c.high, c.low, c.close, c.volume) for c in lst]
             async with _PAIR_LOCKS.async_lock(req.exchange, req.pair):
@@ -2671,10 +2780,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/v1/profit-guard/evaluate")
     async def evaluate_profit_guard_endpoint(
+        request: Request,
         req: ProfitGuardEvalRequestDto,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             ex_u = req.exchange.strip().upper()
             pr_u = req.pair.strip().upper()
@@ -2717,10 +2827,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/bot/close-position")
     async def close_position_with_guard_endpoint(
+        request: Request,
         req: ClosePositionRequestDto,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         with _VPS_RUNTIME._lock:
             cyc = _VPS_RUNTIME.cycles.get(req.cycle_id)
             if cyc is None:
@@ -2730,12 +2841,13 @@ if HAS_FASTAPI:
         async with _PAIR_LOCKS.async_lock(cyc_exchange, cyc_pair):
             try:
                 decision = await asyncio.to_thread(
-                    _VPS_RUNTIME.process_tick_or_attempt_sell_atomic,
+                    _VPS_RUNTIME.close_position_atomic,
                     req.cycle_id,
                     req.best_bid_price,
-                    True,
                     req.trigger_reason,
                 )
+            except LiveSpotCloseForbidden as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=f"Cycle {req.cycle_id} not found") from exc
             state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
@@ -2751,13 +2863,14 @@ if HAS_FASTAPI:
 
     @app.get("/api/state")
     async def get_vps_state(
+        request: Request,
         exchange: Optional[str] = None,
         pair: Optional[str] = None,
         macro_tf: Optional[str] = None,
         chart_tf: Optional[str] = None,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             return await asyncio.to_thread(
                 _VPS_RUNTIME.snapshot_state,
@@ -2771,10 +2884,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/bot/start")
     async def start_vps_bot(
+        request: Request,
         payload: Dict[str, Any],
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             await asyncio.to_thread(_VPS_RUNTIME.start_bot_atomic, payload)
         except ValueError as exc:
@@ -2784,10 +2898,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/bot/stop")
     async def stop_vps_bot(
+        request: Request,
         payload: Optional[Dict[str, Any]] = None,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         reason = str((payload or {}).get("reason", "Bot stopped"))
         await asyncio.to_thread(_VPS_RUNTIME.stop_bot_atomic, reason)
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
@@ -2802,10 +2917,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/simulation/reset")
     async def reset_vps_simulation(
+        request: Request,
         payload: Optional[Dict[str, Any]] = None,
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             await asyncio.to_thread(_VPS_RUNTIME.reset_simulation_atomic, payload or {})
         except LiveSpotResetForbidden as exc:
@@ -2817,10 +2933,11 @@ if HAS_FASTAPI:
 
     @app.post("/api/bot/config")
     async def update_vps_config(
+        request: Request,
         payload: Dict[str, Any],
         x_api_token: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _verify_api_token(x_api_token)
+        _verify_api_token(x_api_token, request)
         try:
             await asyncio.to_thread(_VPS_RUNTIME.update_config_atomic, payload)
         except ValueError as exc:

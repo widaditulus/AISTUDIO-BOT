@@ -30,14 +30,23 @@ enum class ExecutionEngineMode(
   ),
   VPS_CLOUD(
     id = "vps_cloud",
-    badgeLabel = "[MONITOR CLOUD]",
-    titleId = "Mode Monitor / Simulasi Cloud",
-    descriptionId = "Server VPS menjalankan monitor & simulasi cloud; siklus trading pasar penuh belum berjalan di VPS.",
+    badgeLabel = "[PEMANTAUAN SAJA]",
+    titleId = "Mode VPS — Pemantauan Saja",
+    descriptionId = "Pemantauan Saja: server VPS hanya menjalankan monitor & simulasi cloud; siklus trading pasar penuh belum berjalan di VPS.",
   );
 
   companion object {
+    const val VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG =
+      "Tidak dapat beralih ke Mode VPS (Pemantauan Saja) selama masih ada posisi live_spot aktif. Tutup posisi live atau tetap di Mode Lokal HP."
+
     fun fromId(raw: String?): ExecutionEngineMode =
       entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: LOCAL_DEVICE
+
+    fun canSwitchToVpsCloud(hasActiveLiveSpotPositions: Boolean): Boolean =
+      !hasActiveLiveSpotPositions
+
+    fun shouldStopForegroundServiceForVps(hasActiveLiveSpotPositions: Boolean): Boolean =
+      !hasActiveLiveSpotPositions
   }
 }
 

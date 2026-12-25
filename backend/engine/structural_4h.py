@@ -28,7 +28,7 @@ from enum import Enum
 import math
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
+from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 import weakref
 
 
