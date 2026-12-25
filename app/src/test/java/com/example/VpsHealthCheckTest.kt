@@ -279,4 +279,77 @@ class VpsHealthCheckTest {
       server.shutdown()
     }
   }
+
+  @Test
+  fun renderBaseUrlNormalizesWithTrailingSlash() {
+    val cfg = ExecutionEngineConfig(
+      executionMode = ExecutionEngineMode.VPS_CLOUD,
+      vpsBaseUrl = "https://aistudio-bot.onrender.com",
+      vpsApiToken = "tok",
+    )
+    assertEquals("https://aistudio-bot.onrender.com/", cfg.normalizedBaseUrlOrNull())
+  }
+
+  @Test
+  fun health200WithMissingServerToken503SurfacesQuantumApiTokenDetail() = runBlocking {
+    val server = MockWebServer()
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+        "/health" -> MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"status":"ok","service":"quantpulse-backend"}""")
+        "/api/state" -> MockResponse()
+          .setResponseCode(503)
+          .setBody("""{"detail":"QUANTUM_API_TOKEN belum dikonfigurasi pada server (fail-closed)."}""")
+        else -> MockResponse().setResponseCode(404)
+      }
+    }
+    server.start()
+    try {
+      val repo = createRepo()
+      val result = repo.testVpsConnection(
+        ExecutionEngineConfig(
+          executionMode = ExecutionEngineMode.VPS_CLOUD,
+          vpsBaseUrl = server.url("/").toString(),
+          vpsApiToken = "some-token",
+        ),
+      )
+      assertEquals(VpsConnectionStatus.FAILED, result.status)
+      assertTrue("Expected QUANTUM_API_TOKEN detail, got: ${result.message}", result.message.contains("QUANTUM_API_TOKEN"))
+      assertTrue("Must not mislabel missing token as Server Sleep: ${result.message}", !result.message.contains("Server Sleep"))
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
+  fun apiState429SurfacesRateLimitDetail() = runBlocking {
+    val server = MockWebServer()
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+        "/health" -> MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"status":"ok","service":"quantpulse-backend"}""")
+        "/api/state" -> MockResponse()
+          .setResponseCode(429)
+          .setBody("""{"detail":"Terlalu banyak percobaan autentikasi gagal. Coba lagi 30 detik."}""")
+        else -> MockResponse().setResponseCode(404)
+      }
+    }
+    server.start()
+    try {
+      val repo = createRepo()
+      val result = repo.testVpsConnection(
+        ExecutionEngineConfig(
+          executionMode = ExecutionEngineMode.VPS_CLOUD,
+          vpsBaseUrl = server.url("/").toString(),
+          vpsApiToken = "bad-token",
+        ),
+      )
+      assertEquals(VpsConnectionStatus.FAILED, result.status)
+      assertTrue("Expected HTTP 429 rate-limit detail, got: ${result.message}", result.message.contains("Terlalu banyak percobaan"))
+    } finally {
+      server.shutdown()
+    }
+  }
 }

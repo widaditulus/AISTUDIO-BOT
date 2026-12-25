@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -282,7 +284,7 @@ fun SettingsModalSheet(
     selectedExecutionMode != ExecutionEngineMode.VPS_CLOUD -> null
     trimmedVpsUrl.isBlank() -> "URL server VPS wajib diisi saat Mode VPS Cloud dipilih."
     !trimmedVpsUrl.startsWith("http://", ignoreCase = true) && !trimmedVpsUrl.startsWith("https://", ignoreCase = true) ->
-      "URL harus diawali https:// atau http:// (cth: https://123.45.67.89:8000)."
+      "URL harus diawali https:// atau http:// (cth: https://aistudio-bot.onrender.com)."
     runCatching { URI(trimmedVpsUrl) }.getOrNull()?.host.isNullOrBlank() ->
       "Format host/port URL tidak valid."
     else -> null
@@ -326,8 +328,10 @@ fun SettingsModalSheet(
     Column(
       modifier = Modifier
         .fillMaxWidth()
+        .navigationBarsPadding()
+        .imePadding()
         .padding(horizontal = 16.dp)
-        .padding(bottom = 20.dp),
+        .padding(bottom = 16.dp),
       verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
@@ -425,7 +429,8 @@ fun SettingsModalSheet(
         modifier = Modifier
           .fillMaxWidth()
           .weight(1f, fill = false)
-          .verticalScroll(rememberScrollState()),
+          .verticalScroll(rememberScrollState())
+          .padding(bottom = 8.dp),
         verticalArrangement = Arrangement.spacedBy(sectionGap),
       ) {
         if (isSearching && SettingsSectionTab.entries.none { shouldShowSection(it) }) {
@@ -557,6 +562,7 @@ fun SettingsModalSheet(
             },
           )
         }
+        Spacer(modifier = Modifier.height(16.dp))
       }
 
       Button(
@@ -1116,12 +1122,25 @@ private fun SettingsExchangeApiTabContent(
             tint = if (isDisabled) TextMuted else if (isSelected) accent else TextSecondary,
             modifier = Modifier.size(20.dp),
           )
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(mode.titleId, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = if (isDisabled) TextMuted else TextPrimary)
-              Box(modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(accent.copy(alpha = if (isDisabled) 0.08f else 0.18f)).padding(horizontal = 5.dp, vertical = 1.dp)) {
-                Text(mode.badgeLabel, style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold), color = if (isDisabled) TextMuted else accent)
-              }
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+              text = mode.titleId,
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+              color = if (isDisabled) TextMuted else TextPrimary,
+            )
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(accent.copy(alpha = if (isDisabled) 0.08f else 0.18f))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            ) {
+              Text(
+                text = mode.badgeLabel,
+                style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                color = if (isDisabled) TextMuted else accent,
+                maxLines = 1,
+                softWrap = false,
+              )
             }
             Text(mode.descriptionId, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             if (isDisabled) {
@@ -1150,7 +1169,7 @@ private fun SettingsExchangeApiTabContent(
             value = customVpsUrl,
             onValueChange = onVpsUrlChange,
             label = { Text("URL Server VPS") },
-            placeholder = { Text("https://123.45.67.89:8000") },
+            placeholder = { Text("https://aistudio-bot.onrender.com") },
             isError = vpsUrlError != null,
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),

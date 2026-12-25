@@ -213,10 +213,11 @@ class VpsBotRepository(
               checkedAtMillis = System.currentTimeMillis(),
             )
           } else {
+            val detail = extractServerDetail(stateResp.errorBody()?.string())
             VpsConnectionTestResult(
               status = VpsConnectionStatus.FAILED,
               latencyMs = totalLatencyMs,
-              message = formatHttpFailureMessage(stateResp.code(), stateResp.message()),
+              message = formatHttpFailureMessage(stateResp.code(), stateResp.message(), detail),
               checkedAtMillis = System.currentTimeMillis(),
             )
           }
@@ -244,19 +245,21 @@ class VpsBotRepository(
             checkedAtMillis = System.currentTimeMillis(),
           )
         } else {
+          val detail = extractServerDetail(stateResp.errorBody()?.string())
           VpsConnectionTestResult(
             status = VpsConnectionStatus.FAILED,
             latencyMs = latencyMs,
-            message = formatHttpFailureMessage(stateResp.code(), stateResp.message()),
+            message = formatHttpFailureMessage(stateResp.code(), stateResp.message(), detail),
             checkedAtMillis = System.currentTimeMillis(),
           )
         }
       } else {
         val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        val detail = extractServerDetail(healthResp.errorBody()?.string())
         VpsConnectionTestResult(
           status = VpsConnectionStatus.FAILED,
           latencyMs = latencyMs,
-          message = formatHttpFailureMessage(healthResp.code(), healthResp.message()),
+          message = formatHttpFailureMessage(healthResp.code(), healthResp.message(), detail),
           checkedAtMillis = System.currentTimeMillis(),
         )
       }
@@ -296,7 +299,8 @@ class VpsBotRepository(
       }
       val latencyMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
       if (!response.isSuccessful) {
-        return Result.failure(IOException(formatHttpFailureMessage(response.code(), response.message())))
+        val detail = extractServerDetail(response.errorBody()?.string())
+        return Result.failure(IOException(formatHttpFailureMessage(response.code(), response.message(), detail)))
       }
       val dto = response.body()
         ?: return Result.failure(IOException("Server VPS mengembalikan payload /api/state kosong."))
@@ -755,11 +759,32 @@ class VpsBotRepository(
     )
   }
 
-  private fun formatHttpFailureMessage(code: Int, rawMessage: String): String = when (code) {
-    401, 403 -> "HTTP $code Token salah — API Secret Token (X-API-Token) ditolak VPS."
-    404 -> "HTTP 404 — endpoint VPS tidak ditemukan. Pastikan server Python FastAPI aktif."
-    502, 503, 504 -> "HTTP $code Server Sleep / Sedang Bangun — tunggu 30–60 detik lalu coba lagi."
-    else -> "HTTP $code — ${rawMessage.ifBlank { "Server VPS error" }}."
+  private fun extractServerDetail(errorBody: String?): String? {
+    if (errorBody.isNullOrBlank()) return null
+    val match = Regex("\"detail\"\\s*:\\s*\"([^\"]{1,160})\"").find(errorBody)
+    return match?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+  }
+
+  private fun formatHttpFailureMessage(
+    code: Int,
+    rawMessage: String,
+    errorDetail: String? = null,
+  ): String {
+    val detailSuffix = if (!errorDetail.isNullOrBlank()) " ($errorDetail)" else ""
+    return when {
+      code == 401 || code == 403 ->
+        "HTTP $code Token salah — API Secret Token (X-API-Token) ditolak VPS$detailSuffix."
+      code == 404 ->
+        "HTTP 404 — endpoint tidak ditemukan. Pastikan URL dasar benar (cth: https://aistudio-bot.onrender.com tanpa /health) dan server FastAPI aktif."
+      code == 429 ->
+        "HTTP 429 — ${errorDetail ?: "Terlalu banyak percobaan autentikasi gagal. Tunggu sebentar lalu coba lagi."}."
+      code == 503 && errorDetail?.contains("QUANTUM_API_TOKEN", ignoreCase = true) == true ->
+        "HTTP 503 — $errorDetail"
+      code == 502 || code == 503 || code == 504 ->
+        "HTTP $code Server Sleep / Sedang Bangun — tunggu 30–60 detik lalu coba lagi$detailSuffix."
+      else ->
+        "HTTP $code — ${errorDetail ?: rawMessage.ifBlank { "Server VPS error" }}."
+    }
   }
 
   private fun formatExceptionMessage(err: Exception): String = when (err) {

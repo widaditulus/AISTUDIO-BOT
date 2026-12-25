@@ -2091,8 +2091,23 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       customMakerSellFees = customMakerSellFees,
       alertSettings = cleanAlertSettings,
     )
+    val previousExecConfig = _uiState.value.executionConfig
+    val vpsEndpointChanged = executionMode == ExecutionEngineMode.VPS_CLOUD && (
+      previousExecConfig.executionMode != ExecutionEngineMode.VPS_CLOUD ||
+        previousExecConfig.vpsBaseUrl.trim().trimEnd('/') != trimmedUrl.trimEnd('/') ||
+        previousExecConfig.vpsApiToken.trim() != apiToken.trim()
+      )
     viewModelScope.launch {
       executionConfigStore.saveExecutionConfig(nextExecConfig)
+      if (vpsEndpointChanged) {
+        _uiState.update { cur ->
+          cur.copy(
+            vpsLastSyncedMillis = 0L,
+            vpsConnectionError = null,
+            vpsTestResult = VpsConnectionTestResult(),
+          )
+        }
+      }
       persistUpdatedSettingsAndRecompute(
         updated = updated,
         closeSettingsModal = true,
