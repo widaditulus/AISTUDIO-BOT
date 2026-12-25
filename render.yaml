@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: quantpulse-backend
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: uvicorn backend.quantum_quant_api:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.11.9"
+      - key: QUANTUM_API_TOKEN
+        sync: false
+      - key: QUANTUM_SIGNALS_DB_PATH
+        value: /tmp/quantum_signals.db
+      - key: QUANTUM_RUNTIME_DB_PATH
+        value: /tmp/quantum_runtime_state.db
