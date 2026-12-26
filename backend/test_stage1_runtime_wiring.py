@@ -282,7 +282,9 @@ class TestStage1RuntimeWiring(unittest.TestCase):
             )
 
     def test_crash_after_post_then_restart_total_post_buy_equals_1(self) -> None:
+        clock = {"now": 100.0}
         db = _SharedFakePostgres()
+        db.now_fn = lambda: clock["now"]
         fake_mod = db.make_module()
 
         class _SimulatedCrash(BaseException):
@@ -328,7 +330,8 @@ class TestStage1RuntimeWiring(unittest.TestCase):
                 self.assertEqual(len(pending), 1)
                 self.assertEqual(pending[0]["status"], "SUBMITTING")
 
-                # Simulate fresh process restart with new SQLite DB, restoring from Neon
+                # Simulate fresh process restart after crashed leader's 30s lease expires
+                clock["now"] += 31.0
                 adapter.on_place = None
                 pg2 = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
                 rt2 = api_mod.VpsBotRuntime(
@@ -336,7 +339,7 @@ class TestStage1RuntimeWiring(unittest.TestCase):
                     adapters={"BINANCE": adapter},
                     pg_store=pg2,
                 )
-                rt2.run_background_tick(now_ms=1_700_000_015_000)
+                rt2.run_background_tick(now_ms=1_700_000_035_000)
                 self.assertEqual(adapter.buy_posts(), 1, "Restart must reconcile SUBMITTING and NEVER re-POST BUY")
                 self.assertEqual(len(rt2.pending_exchange_orders), 0)
                 self.assertEqual(len(rt2.cycles), 1)
@@ -627,6 +630,457 @@ class TestStage1RuntimeWiring(unittest.TestCase):
                 cyc = rt.cycles.get("vps-binance-btcusdt-7007")
                 self.assertIsNotNone(cyc)
                 self.assertAlmostEqual(cyc.total_coin_qty, 0.0004, places=8)
+                rt._store.close()
+
+    def test_single_execute_order_gateway_only_one_place_spot_order_call(self) -> None:
+        api_path = os.path.join(os.path.dirname(__file__), "quantum_quant_api.py")
+        with open(api_path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+        hits = [(idx + 1, line.strip()) for idx, line in enumerate(lines) if "place_spot_order(" in line]
+        self.assertEqual(len(hits), 1, f"Expected exactly 1 place_spot_order call in quantum_quant_api.py, found: {hits}")
+        self.assertTrue(hasattr(api_mod.VpsBotRuntime, "execute_order"), "VpsBotRuntime must define execute_order()")
+
+    def test_self_lock_not_held_during_network_io_in_execute_order(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+        in_post = threading.Event()
+        release_post = threading.Event()
+        lock_acquired_during_post = {"ok": False}
+
+        def _blocking_sell(rec):
+            if rec["side"] == "SELL":
+                in_post.set()
+                release_post.wait(timeout=3.0)
+            return OrderExecutionResult(
+                exchange="BINANCE",
+                pair=rec["pair"],
+                side=rec["side"],
+                order_type="MARKET",
+                status="FILLED",
+                outcome="ACCEPTED",
+                order_id="EX-SELL-LOCK",
+                client_order_id=rec["client_order_id"],
+                filled_qty=rec["quantity"],
+                avg_fill_price=55_000.0,
+            )
+
+        adapter = _FakeLiveAdapter(price=55_000.0, bid=55_000.0, ask=55_000.0, on_place=_blocking_sell)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=55_000.0, bucket=8008)
+                cycle, status = rt.open_cycle_tranche1_atomic(
+                    cycle_id="cyc-lock-check",
+                    exchange="BINANCE",
+                    pair="BTC/USDT",
+                    total_allocated_pair_capital=200.0,
+                    fill_price=50_000.0,
+                    reason="seed live cycle",
+                    market_regime="STRONG_BULLISH",
+                    structural_4h_classification="STRONG_BULLISH",
+                    has_15m_60m_bullish_reversal=True,
+                )
+                self.assertIsNotNone(cycle, msg=status)
+
+                def _close():
+                    rt.close_position_atomic("cyc-lock-check", best_bid_price=55_000.0, now_ms=1_700_000_000_000)
+
+                t = threading.Thread(target=_close)
+                t.start()
+                self.assertTrue(in_post.wait(timeout=3.0))
+                # Verify another thread can acquire rt._lock while network POST is in flight
+                def _probe_lock():
+                    acquired = rt._lock.acquire(timeout=0.5)
+                    if acquired:
+                        lock_acquired_during_post["ok"] = True
+                        rt._lock.release()
+
+                probe = threading.Thread(target=_probe_lock)
+                probe.start()
+                probe.join(timeout=1.5)
+                release_post.set()
+                t.join(timeout=5.0)
+
+                self.assertTrue(lock_acquired_during_post["ok"], "self._lock must NOT be held during network POST")
+                self.assertTrue(hasattr(rt, "_order_lock"), "VpsBotRuntime must share _order_lock across tick and close")
+                rt._store.close()
+
+    def test_new_leader_reloads_state_from_neon_after_lease_expiry(self) -> None:
+        clock = {"now": 100.0}
+        db = _SharedFakePostgres()
+        db.now_fn = lambda: clock["now"]
+        fake_mod = db.make_module()
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg_a = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                pg_b = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt_a = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_a.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_a,
+                )
+                rt_b = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_b.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_b,
+                )
+                _configure_live_runtime(rt_a, price=50_000.0, bucket=9009)
+                _configure_live_runtime(rt_b, price=50_000.0, bucket=9009)
+
+                # rt_a acquires lease and opens a BUY cycle (saved to Neon)
+                rt_a.run_background_tick(now_ms=1_700_000_000_000)
+                self.assertEqual(adapter.buy_posts(), 1)
+                self.assertEqual(len(rt_b.cycles), 0, "rt_b starts stale before becoming leader")
+
+                # While rt_a lease is active, rt_b must NOT send orders
+                rt_b.run_background_tick(now_ms=1_700_000_010_000)
+                self.assertEqual(adapter.buy_posts(), 1)
+
+                # Advance clock past 30s lease TTL so rt_b becomes the new leader
+                clock["now"] += 31.0
+                rt_b.run_background_tick(now_ms=1_700_000_035_000)
+                self.assertEqual(adapter.buy_posts(), 1, "New leader must reload Neon state before acting")
+                self.assertEqual(len(rt_b.cycles), 1, "New leader must have reloaded rt_a's open cycle from Neon")
+                rt_a._store.close()
+                rt_b._store.close()
+
+    def test_blocked_write_halts_new_orders_until_retry_save_succeeds(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=50_000.0, bucket=9100)
+
+                # Simulate an earlier Neon write failure leaving store blocked
+                db.fail_all_saves = True
+                self.assertFalse(rt._sync_pg_if_changed())
+                self.assertTrue(pg._write_blocked_due_to_error)
+
+                # While still blocked and Neon down -> zero POSTs
+                rt.run_background_tick(now_ms=1_700_000_000_000)
+                self.assertEqual(adapter.buy_posts(), 0)
+                self.assertTrue(pg._write_blocked_due_to_error)
+
+                # Neon recovers -> tick retries save, clears block, and resumes trading
+                db.fail_all_saves = False
+                rt.run_background_tick(now_ms=1_700_000_015_000)
+                self.assertFalse(pg._write_blocked_due_to_error)
+                self.assertEqual(adapter.buy_posts(), 1)
+                rt._store.close()
+
+    def test_partial_buy_0004_then_expired_books_0004_and_removes_pending(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+
+        def _partial_expired(rec):
+            return OrderExecutionResult(
+                exchange="BINANCE",
+                pair=rec["pair"],
+                side="BUY",
+                order_type="MARKET",
+                status="EXPIRED",
+                outcome="REJECTED",
+                order_id="EX-BUY-EXP-1",
+                client_order_id=rec["client_order_id"],
+                filled_qty=0.0004,
+                avg_fill_price=50_000.0,
+            )
+
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0, on_place=_partial_expired)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=50_000.0, bucket=9200)
+                rt.run_background_tick(now_ms=1_700_000_000_000)
+
+                self.assertEqual(len(rt.pending_exchange_orders), 0)
+                self.assertEqual(len(rt.cycles), 1)
+                cyc = next(iter(rt.cycles.values()))
+                self.assertAlmostEqual(cyc.total_coin_qty, 0.0004, places=8)
+                rt._store.close()
+
+    def test_partial_sell_0004_then_canceled_books_0004_and_removes_pending(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+
+        def _partial_sell_canceled(rec):
+            return OrderExecutionResult(
+                exchange="BINANCE",
+                pair=rec["pair"],
+                side="SELL",
+                order_type="MARKET",
+                status="CANCELED",
+                outcome="REJECTED",
+                order_id="EX-SELL-PART-1",
+                client_order_id=rec["client_order_id"],
+                filled_qty=0.0004,
+                avg_fill_price=55_000.0,
+            )
+
+        adapter = _FakeLiveAdapter(price=55_000.0, bid=55_000.0, ask=55_000.0, on_place=_partial_sell_canceled)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=55_000.0, bucket=9300)
+                cycle, status = rt.open_cycle_tranche1_atomic(
+                    cycle_id="cyc-partial-sell",
+                    exchange="BINANCE",
+                    pair="BTC/USDT",
+                    total_allocated_pair_capital=200.0,
+                    fill_price=50_000.0,
+                    reason="seed live cycle",
+                    market_regime="STRONG_BULLISH",
+                    structural_4h_classification="STRONG_BULLISH",
+                    has_15m_60m_bullish_reversal=True,
+                    actual_coin_qty=0.0008,
+                )
+                self.assertIsNotNone(cycle, msg=status)
+                self.assertAlmostEqual(cycle.total_coin_qty, 0.0008, places=8)
+                wallet_before = rt.wallets["usdt_available"]
+
+                rt.close_position_atomic("cyc-partial-sell", best_bid_price=55_000.0, now_ms=1_700_000_000_000)
+
+                self.assertEqual(len(rt.pending_exchange_orders), 0, "Pending SELL must be removed after booking partial fill")
+                cyc_after = rt.cycles.get("cyc-partial-sell")
+                self.assertIsNotNone(cyc_after)
+                self.assertFalse(cyc_after.closed)
+                self.assertAlmostEqual(cyc_after.total_coin_qty, 0.0004, places=8)
+                self.assertGreater(rt.wallets["usdt_available"], wallet_before)
+                rt._store.close()
+
+    def test_item1_lease_renewed_every_tick_even_without_orders_and_old_leader_reloads(self) -> None:
+        clock = {"now": 100.0}
+        db = _SharedFakePostgres()
+        db.now_fn = lambda: clock["now"]
+        fake_mod = db.make_module()
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg_a = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                pg_b = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt_a = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_a.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_a,
+                )
+                rt_b = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_b.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_b,
+                )
+                _configure_live_runtime(rt_a, price=50_000.0, bucket=9401)
+                _configure_live_runtime(rt_b, price=50_000.0, bucket=9401)
+                # No entry signal yet -> verify lease is STILL renewed on every tick (even idle)
+                rt_a.last_market_context["entry_signal_ready"] = False
+                rt_a.bot_running = False
+                rt_a.run_background_tick(now_ms=1_700_000_000_000)
+                self.assertIn("vps-primary", db.leases, "Lease must be acquired/renewed on every live tick even when bot_running=False")
+                tok1 = db.leases["vps-primary"]["fencing_token"]
+                rt_a.run_background_tick(now_ms=1_700_000_010_000)
+                self.assertGreater(db.leases["vps-primary"]["fencing_token"], tok1, "Lease must renew on idle tick without orders")
+
+                # Now rt_a is running and trades; then rt_a lease expires, rt_b takes over & trades bucket 9402
+                rt_a.bot_running = True
+                rt_a.last_market_context["entry_signal_ready"] = True
+                rt_a.run_background_tick(now_ms=1_700_000_015_000)
+                self.assertEqual(adapter.buy_posts(), 1)
+                # Lease expires -> rt_b takes over with stale memory and MUST reload rt_a's cycle (no 2nd BUY)
+                clock["now"] += 31.0
+                rt_b.run_background_tick(now_ms=1_700_000_050_000)
+                self.assertEqual(adapter.buy_posts(), 1)
+                self.assertEqual(len(rt_b.cycles), 1)
+                rt_a._store.close()
+                rt_b._store.close()
+
+    def test_item2_live_writes_always_fenced_and_non_leader_config_rejected_without_wiping_positions(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg_a = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                pg_b = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt_a = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_a.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_a,
+                )
+                rt_b = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt_b.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg_b,
+                )
+                _configure_live_runtime(rt_a, price=50_000.0, bucket=9501)
+                # rt_a becomes leader and saves 1 open live position to Neon
+                rt_a.run_background_tick(now_ms=1_700_000_000_000)
+                saved_before = db.state_rows[pg_mod.DEFAULT_STATE_KEY]
+                self.assertEqual(len(saved_before.get("cycles") or []), 1)
+
+                # Track fenced writes on pg_a vs any unfenced save_state_if_changed call
+                unfenced_calls = []
+                orig_unfenced = pg_a.save_state_if_changed
+                pg_a.save_state_if_changed = lambda *a, **k: (unfenced_calls.append(1) or orig_unfenced(*a, **k))
+                rt_a.update_config_atomic({"order_capital": 250.0})
+                self.assertEqual(unfenced_calls, [], "Live state writes MUST use save_state_with_fencing_token, never save_state_if_changed")
+
+                # rt_b is non-leader with stale empty cycles; attempting update_config_atomic MUST raise NotLeaderError (HTTP 409)
+                rt_b.execution_mode = "live_spot"
+                self.assertTrue(hasattr(api_mod, "NotLeaderError"), "NotLeaderError must exist for HTTP 409 mapping")
+                with self.assertRaises(api_mod.NotLeaderError):
+                    rt_b.update_config_atomic({"order_capital": 300.0})
+                saved_after = db.state_rows[pg_mod.DEFAULT_STATE_KEY]
+                self.assertEqual(len(saved_after.get("cycles") or []), 1, "Non-leader config write must NEVER wipe Neon positions")
+                rt_a._store.close()
+                rt_b._store.close()
+
+    def test_item3_partial_sell_books_pnl_fee_once_and_remaining_qty_can_be_sold(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+        sell_mode = {"mode": "PARTIAL_EXPIRED"}
+
+        def _on_place(rec):
+            if sell_mode["mode"] == "PARTIAL_EXPIRED":
+                return OrderExecutionResult(
+                    exchange="BINANCE",
+                    pair=rec["pair"],
+                    side="SELL",
+                    order_type="MARKET",
+                    status="EXPIRED",
+                    outcome="REJECTED",
+                    order_id="EX-SELL-PART-EXP",
+                    client_order_id=rec["client_order_id"],
+                    filled_qty=0.0004,
+                    avg_fill_price=55_000.0,
+                    fee_quote=0.022,
+                )
+            return OrderExecutionResult(
+                exchange="BINANCE",
+                pair=rec["pair"],
+                side="SELL",
+                order_type="MARKET",
+                status="FILLED",
+                outcome="ACCEPTED",
+                order_id="EX-SELL-REM-FULL",
+                client_order_id=rec["client_order_id"],
+                filled_qty=rec["quantity"],
+                avg_fill_price=55_000.0,
+                fee_quote=0.022,
+            )
+
+        adapter = _FakeLiveAdapter(price=55_000.0, bid=55_000.0, ask=55_000.0, on_place=_on_place)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=55_000.0, bucket=9601)
+                cycle, status = rt.open_cycle_tranche1_atomic(
+                    cycle_id="cyc-partial-sell-rem",
+                    exchange="BINANCE",
+                    pair="BTC/USDT",
+                    total_allocated_pair_capital=200.0,
+                    fill_price=50_000.0,
+                    reason="seed live cycle",
+                    market_regime="STRONG_BULLISH",
+                    structural_4h_classification="STRONG_BULLISH",
+                    has_15m_60m_bullish_reversal=True,
+                    actual_coin_qty=0.0008,
+                )
+                self.assertIsNotNone(cycle, msg=status)
+                # 1st close attempt -> partial 0.0004 EXPIRED
+                rt.close_position_atomic("cyc-partial-sell-rem", best_bid_price=55_000.0, now_ms=1_700_000_000_000)
+                self.assertEqual(len(rt.pending_exchange_orders), 0)
+                cyc_mid = rt.cycles.get("cyc-partial-sell-rem")
+                self.assertIsNotNone(cyc_mid)
+                self.assertFalse(cyc_mid.closed)
+                self.assertAlmostEqual(cyc_mid.total_coin_qty, 0.0004, places=8)
+                pnl_after_first = rt.live_stats["realized_net_pnl_usdt"]
+                fee_after_first = rt.live_stats["total_fees_taxes_usdt"]
+                self.assertGreater(fee_after_first, 0.0)
+
+                # Re-booking same partial fill idempotency key must NOT double-book PnL/fee
+                first_sell_cid = adapter.post_calls[0]["client_order_id"]
+                rt._book_partial_sell_fill_atomic(
+                    cycle_id="cyc-partial-sell-rem",
+                    filled_qty=0.0004,
+                    fill_price=55_000.0,
+                    trigger_reason="DUP_RETRY",
+                    now_ms=1_700_000_005_000,
+                    idempotency=(first_sell_cid, "cyc-partial-sell-rem", "BINANCE", "BTC/USDT", "SELL", 1),
+                    delete_pending_id=first_sell_cid,
+                    fee_quote=0.022,
+                )
+                self.assertAlmostEqual(rt.live_stats["realized_net_pnl_usdt"], pnl_after_first, places=8)
+                self.assertAlmostEqual(rt.live_stats["total_fees_taxes_usdt"], fee_after_first, places=8)
+
+                # Remaining 0.0004 MUST still be sellable!
+                sell_mode["mode"] = "FULL_REMAINING"
+                rt.close_position_atomic("cyc-partial-sell-rem", best_bid_price=55_000.0, now_ms=1_700_000_010_000)
+                self.assertEqual(adapter.sell_posts(), 2, "Remaining 0.0004 must be sellable after partial SELL")
+                self.assertTrue(rt.cycles["cyc-partial-sell-rem"].closed)
+                self.assertEqual(len(rt.pending_exchange_orders), 0)
+                rt._store.close()
+
+    def test_item4_balance_fetch_failure_blocks_live_buy_orders(self) -> None:
+        db = _SharedFakePostgres()
+        fake_mod = db.make_module()
+        adapter = _FakeLiveAdapter(price=50_000.0, bid=50_000.0, ask=50_000.0)
+        adapter.fetch_balances = mock.MagicMock(side_effect=api_mod.ExchangeAdapterError("balance API 503"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ENABLE_LIVE_VPS_EXECUTION": "true"}, clear=False), mock.patch.object(
+                pg_mod, "_resolve_psycopg", return_value=fake_mod
+            ):
+                pg = PostgresStateStore(database_url="postgresql://user:pass@localhost/db")
+                rt = api_mod.VpsBotRuntime(
+                    db_path=os.path.join(tmp, "rt.db"),
+                    adapters={"BINANCE": adapter},
+                    pg_store=pg,
+                )
+                _configure_live_runtime(rt, price=50_000.0, bucket=9701)
+                rt.run_background_tick(now_ms=1_700_000_000_000)
+                self.assertEqual(adapter.buy_posts(), 0, "Failed fetch_balances() in live mode MUST block all BUY orders")
                 rt._store.close()
 
 

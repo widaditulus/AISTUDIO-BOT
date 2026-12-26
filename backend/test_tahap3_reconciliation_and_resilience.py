@@ -15,7 +15,10 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import logging
 import os
 import tempfile
 import unittest
@@ -609,6 +612,52 @@ class TestTahap3ReconciliationAndResilience(unittest.TestCase):
                 self.assertIn("[REDACTED]", logged_msg)
             finally:
                 rt._store.close()
+
+    def test_log_decision_reason_emits_to_stdout_under_uvicorn_defaults_redacted(self) -> None:
+        self.assertFalse(MAKER_FIRST_LIVE_GATE_ENABLED)
+        mod_logger = logging.getLogger("backend.quantum_quant_api")
+        self.assertLessEqual(mod_logger.level, logging.INFO)
+        self.assertNotEqual(mod_logger.level, logging.NOTSET)
+        self.assertTrue(any(isinstance(h, logging.StreamHandler) for h in mod_logger.handlers))
+
+        root_logger = logging.getLogger()
+        orig_root_level = root_logger.level
+        orig_root_handlers = list(root_logger.handlers)
+        pg_mock = _make_mock_pg_store()
+        buf = io.StringIO()
+        try:
+            # Simulate Uvicorn default logging: root logger WARNING with no handlers
+            root_logger.setLevel(logging.WARNING)
+            root_logger.handlers = []
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = VpsBotRuntime(db_path=os.path.join(tmp, "obs_stdout.db"), pg_store=pg_mock)
+                try:
+                    snap_before, _ = rt._build_pg_snapshot_locked()
+                    digest_before = compute_state_digest(snap_before)
+
+                    with contextlib.redirect_stdout(buf):
+                        rt._log_decision_reason(
+                            "INDODAX",
+                            "BTC/IDR",
+                            "ENTRY_SKIP_TEST",
+                            "Blocked api_key=MY_SECRET_KEY_12345",
+                            now_ms=1_700_000_000_123,
+                        )
+
+                    snap_after, _ = rt._build_pg_snapshot_locked()
+                    self.assertEqual(digest_before, compute_state_digest(snap_after))
+                    self.assertEqual(pg_mock.save_state_if_changed.call_count, 0)
+                    self.assertEqual(pg_mock.save_state_with_fencing_token.call_count, 0)
+                finally:
+                    rt._store.close()
+        finally:
+            root_logger.setLevel(orig_root_level)
+            root_logger.handlers = orig_root_handlers
+
+        stdout_text = buf.getvalue()
+        self.assertIn("BOT_DECISION [INDODAX BTC/IDR] ENTRY_SKIP_TEST:", stdout_text)
+        self.assertNotIn("MY_SECRET_KEY_12345", stdout_text)
+        self.assertIn("[REDACTED]", stdout_text)
 
 
 if __name__ == "__main__":

@@ -178,6 +178,8 @@ class Vps247ExecutionTests(unittest.TestCase):
         mock_pg_disabled = mock.MagicMock()
         mock_pg_disabled.is_enabled = True
         mock_pg_disabled.load_state_result.return_value = LoadResult(status="NOT_FOUND")
+        mock_pg_disabled.acquire_leader_lease.return_value = (True, 1)
+        mock_pg_disabled.save_state_with_fencing_token.return_value = True
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "fail_closed_keys.db")
             rt = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport2), pg_store=mock_pg_disabled)
