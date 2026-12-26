@@ -3819,6 +3819,46 @@ class VpsBotRuntime:
         allow_bearish = bool(
             sig.get("allow_bearish_spot_reversal_entry", market_ctx.get("allow_bearish_spot_reversal_entry", False))
         )
+        rvol = 0.0
+        rvol_bonus = 0
+        if isinstance(candles_raw, list) and len(candles_raw) >= 21:
+            vols = [float(c.get("volume") or 0.0) for c in candles_raw]
+            last_vol = vols[-1]
+            prev_20 = vols[-21:-1]
+            avg_vol = sum(prev_20) / len(prev_20) if prev_20 else 0.0
+            if avg_vol > 0:
+                rvol = last_vol / avg_vol
+            last_c = float(candles_raw[-1].get("close") or 0.0)
+            last_o = float(candles_raw[-1].get("open") or 0.0)
+            is_accum = last_c >= last_o
+            if rvol > 2.0 and is_accum:
+                rvol_bonus = 15
+
+        ob_bonus = 0
+        try:
+            adapter = self._adapters.get(exchange.upper())
+            if adapter is not None:
+                ob = adapter.fetch_orderbook(pair, depth=20)
+                sum_bids = sum(q for p, q in (ob.bids or []))
+                sum_asks = sum(q for p, q in (ob.asks or []))
+                ob_imb = (sum_bids / sum_asks) if sum_asks > 0 else 1.0
+                if ob_imb > 1.3:
+                    ob_bonus = 10
+        except Exception as exc:
+            self._log_decision_reason(exchange, pair, "ORDERBOOK_FETCH_FAIL", str(exc), now_ms=int(time.time()*1000))
+            ob_bonus = 0
+
+        smart_money_score_bonus = rvol_bonus + ob_bonus
+
+        if not is_live_vps_execution_enabled():
+            rsi_val_check = 50.0
+            if isinstance(candles_raw, list) and len(candles_raw) >= 15:
+                closes_check = [float(c.get("close") or 0.0) for c in candles_raw if float(c.get("close") or 0.0) > 0]
+                if len(closes_check) >= 15:
+                    rsi_val_check = calculate_rsi_14(closes_check, 14)
+            if rvol >= 1.5 and rsi_val_check <= 40.0:
+                entry_ready = True
+
         spot_rev_conf = sig.get("spot_reversal_confirmation") or market_ctx.get("spot_reversal_confirmation")
         return {
             "market_regime": eff_regime,
@@ -3834,6 +3874,8 @@ class VpsBotRuntime:
             "spot_reversal_confirmation": spot_rev_conf if isinstance(spot_rev_conf, dict) else None,
             "decision_detail": str(sig.get("decision_detail") or ""),
             "signal_bucket": sig.get("signal_bucket") or market_ctx.get("signal_bucket"),
+            "smart_money_score_bonus": smart_money_score_bonus,
+            "rvol": rvol,
         }
 
     def _refresh_pair_candles_outside_lock(
@@ -4430,6 +4472,17 @@ class VpsBotRuntime:
                 prec = _PROFIT_GUARD.precision_spec_for(cyc_snap.exchange, cyc_snap.pair)
                 qty_d = prec.quantize_qty_down(_d(so_dec.safety_order_capital_quote) / _d(buy_px))
                 qty_f = float(qty_d)
+                order_notional = qty_f * buy_px
+                min_notional_f = float(prec.min_notional)
+                if order_notional < min_notional_f:
+                    self._log_decision_reason(
+                        cyc_snap.exchange,
+                        cyc_snap.pair,
+                        "MIN_NOTIONAL_GUARD",
+                        f"notional={order_notional}, min_notional={min_notional_f}, pair={cyc_snap.pair}",
+                        now_ms=ts_ms,
+                    )
+                    continue
                 with self._lock:
                     already_so = self._store.has_idempotency_key(so_cid) or (so_cid in self.pending_exchange_orders)
                 if qty_f <= 0 or already_so:
@@ -4636,6 +4689,17 @@ class VpsBotRuntime:
                     continue
                 qty_d = prec.quantize_qty_down(t1_cap_d / _d(entry_px))
                 qty_f = float(qty_d)
+                order_notional = qty_f * entry_px
+                min_notional_f = float(prec.min_notional)
+                if order_notional < min_notional_f:
+                    self._log_decision_reason(
+                        target_ex,
+                        pair,
+                        "MIN_NOTIONAL_GUARD",
+                        f"notional={order_notional}, min_notional={min_notional_f}, pair={pair}",
+                        now_ms=ts_ms,
+                    )
+                    continue
                 if qty_f <= 0.0:
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_QTY_ZERO", f"qty <= 0 setelah step_size {prec.step_size}", now_ms=ts_ms)
                     continue

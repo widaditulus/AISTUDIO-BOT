@@ -550,6 +550,8 @@ def _normalize_candle_rows(rows: List[Dict[str, Any]], limit: int) -> List[Dict[
         except (TypeError, ValueError):
             continue
     ordered = [by_ts[k] for k in sorted(by_ts.keys())]
+    if len(ordered) < 30:
+        logger.warning("CANDLE_INSUFFICIENT_BARS: jumlah candle valid %d < 30", len(ordered))
     safe_limit = max(1, int(limit))
     return ordered[-safe_limit:]
 
