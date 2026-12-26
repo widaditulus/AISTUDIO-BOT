@@ -8,6 +8,7 @@ Unit tests for Tahap 1 hardening:
 from __future__ import annotations
 
 import os
+from typing import Any, Tuple
 import unittest
 from unittest import mock
 
