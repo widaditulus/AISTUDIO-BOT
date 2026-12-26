@@ -200,6 +200,7 @@ fun SettingsModalSheet(
   preferredAllocationPct: Int = 90,
   onPreferredAllocationPctChange: (Int) -> Unit = {},
   hasActiveLiveSpotPositions: Boolean = false,
+  hasActivePendingOrders: Boolean = false,
   vpsLastSyncedMillis: Long = 0L,
   vpsConnectionError: String? = null,
   vpsRuntimeMode: String = "unknown",
@@ -513,13 +514,16 @@ fun SettingsModalSheet(
             liveApiStatusByExchange = liveApiStatusByExchange,
             cardPadding = cardPadding,
             hasActiveLiveSpotPositions = hasActiveLiveSpotPositions,
+            hasActivePendingOrders = hasActivePendingOrders,
             vpsLastSyncedMillis = vpsLastSyncedMillis,
             vpsConnectionError = vpsConnectionError,
             vpsRuntimeMode = vpsRuntimeMode,
             vpsRuntimeModeReason = vpsRuntimeModeReason,
             vpsExchangeConnectionStatus = vpsExchangeConnectionStatus,
             onSelectExecutionMode = { mode ->
-              if (mode != ExecutionEngineMode.VPS_CLOUD || ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)) {
+              if (mode != ExecutionEngineMode.VPS_CLOUD ||
+                ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions, hasActivePendingOrders)
+              ) {
                 selectedExecutionMode = mode
               }
             },
@@ -1013,6 +1017,7 @@ private fun SettingsExchangeApiTabContent(
   liveApiStatusByExchange: Map<Exchange, LiveApiConnectionStatus>,
   cardPadding: androidx.compose.ui.unit.Dp,
   hasActiveLiveSpotPositions: Boolean = false,
+  hasActivePendingOrders: Boolean = false,
   vpsLastSyncedMillis: Long = 0L,
   vpsConnectionError: String? = null,
   vpsRuntimeMode: String = "unknown",
@@ -1105,7 +1110,8 @@ private fun SettingsExchangeApiTabContent(
 
       ExecutionEngineMode.entries.forEach { mode ->
         val isSelected = selectedExecutionMode == mode
-        val isDisabled = mode == ExecutionEngineMode.VPS_CLOUD && !ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)
+        val isDisabled = mode == ExecutionEngineMode.VPS_CLOUD &&
+          !ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions, hasActivePendingOrders)
         val accent = if (mode == ExecutionEngineMode.VPS_CLOUD) Ema21Cyan else BullishEmerald
         Row(
           modifier = Modifier
@@ -1155,7 +1161,8 @@ private fun SettingsExchangeApiTabContent(
             Text(mode.descriptionId, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             if (isDisabled) {
               Text(
-                ExecutionEngineMode.VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG,
+                ExecutionEngineMode.vpsSwitchBlockReason(hasActiveLiveSpotPositions, hasActivePendingOrders)
+                  ?: ExecutionEngineMode.VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG,
                 style = MaterialTheme.typography.bodySmall,
                 color = AmberSignal,
               )

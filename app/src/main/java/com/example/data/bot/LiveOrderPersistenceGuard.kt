@@ -1,10 +1,14 @@
 package com.example.data.bot
 
+import com.example.data.network.InvalidOrderExecutionException
 import com.example.data.network.LiveOrderExecutionResult
 import com.example.model.BotState
 import com.example.model.Exchange
+import com.example.model.ExecutionLog
+import com.example.model.LogStatus
 import com.example.model.PendingOrder
 import com.example.model.PendingOrderStatus
+import com.example.util.CurrencyFormatter
 
 data class LiveOrderPersistResult(
   val state: BotState,
@@ -136,3 +140,109 @@ fun clearSubmittingOrder(
 ): BotState = state.copy(
   pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId },
 )
+
+/**
+ * Classifies only definitive pre-POST validation or explicit exchange rejection errors.
+ * [InvalidOrderExecutionException] means an accepted/unparseable or unbookable fill and MUST
+ * never be treated as a definitive rejection that clears a `SUBMITTING` order.
+ */
+fun isExplicitPrePostOrExchangeRejection(err: Throwable): Boolean =
+  err !is InvalidOrderExecutionException &&
+    (err is IllegalStateException || err is IllegalArgumentException || err is SecurityException)
+
+fun markPendingReconcileState(
+  state: BotState,
+  exchange: Exchange,
+  pair: String,
+  clientOrderId: String,
+  side: String,
+  markPosition: Boolean,
+  sentQuoteAmount: Double,
+  sentCoinQty: Double,
+  positionId: String? = null,
+  reasonMessage: String? = null,
+): BotState {
+  val existing = state.pendingOrders.firstOrNull { it.clientOrderId == clientOrderId }
+  val matchedPositionId = state.openPositions.firstOrNull {
+    it.exchange == exchange && it.pair.equals(pair, ignoreCase = true) && it.isLiveOrder
+  }?.id
+  val resolvedPositionId = positionId
+    ?: existing?.positionId
+    ?: if (side.equals("SELL", ignoreCase = true)) matchedPositionId else null
+  val nowMillis = System.currentTimeMillis()
+  val pending = PendingOrder(
+    clientOrderId = clientOrderId,
+    exchange = exchange,
+    pair = pair,
+    side = side.uppercase(),
+    createdAtMillis = existing?.createdAtMillis ?: nowMillis,
+    sentQuoteAmount = sentQuoteAmount.takeIf { it.isFinite() && it > 0.0 } ?: existing?.sentQuoteAmount ?: 0.0,
+    sentCoinQty = sentCoinQty.takeIf { it.isFinite() && it > 0.0 } ?: existing?.sentCoinQty ?: 0.0,
+    positionId = resolvedPositionId,
+    status = PendingOrderStatus.PENDING_RECONCILE,
+    lastMessage = reasonMessage?.takeIf { it.isNotBlank() } ?: existing?.lastMessage.orEmpty(),
+  )
+  val log = ExecutionLog(
+    id = "log-${System.nanoTime()}",
+    timestamp = CurrencyFormatter.formatWibTimestamp(nowMillis),
+    exchange = exchange,
+    pair = pair,
+    action = "PENDING_RECONCILE",
+    detailId = "$side order $clientOrderId ambigu (${reasonMessage ?: "I/O/HTTP 5xx/validasi fill"}). Rekonsiliasi order & saldo ke bursa sebelum retry; posisi lokal tidak dihapus.",
+    feeAmount = 0.0,
+    taxAmount = 0.0,
+    price = 0.0,
+    status = LogStatus.WARNING,
+    isLiveOrder = true,
+  )
+  return state.copy(
+    openPositions = if (markPosition) {
+      state.openPositions.map { pos ->
+        if (pos.exchange == exchange &&
+          pos.pair.equals(pair, ignoreCase = true) &&
+          pos.isLiveOrder
+        ) {
+          pos.copy(lastSellGateStatus = "PENDING_RECONCILE")
+        } else {
+          pos
+        }
+      }
+    } else {
+      state.openPositions
+    },
+    pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId } + pending,
+    executionLogs = (listOf(log) + state.executionLogs).take(40),
+  )
+}
+
+/**
+ * Pure failure transition for an order currently in `SUBMITTING`:
+ * clears only on explicit rejection, otherwise promotes to `PENDING_RECONCILE`.
+ */
+fun handleSubmittingOrderException(
+  state: BotState,
+  exchange: Exchange,
+  pair: String,
+  clientOrderId: String,
+  side: String,
+  markPosition: Boolean,
+  sentQuoteAmount: Double,
+  sentCoinQty: Double,
+  positionId: String? = null,
+  err: Throwable,
+): BotState = if (isExplicitPrePostOrExchangeRejection(err)) {
+  clearSubmittingOrder(state, clientOrderId)
+} else {
+  markPendingReconcileState(
+    state = state,
+    exchange = exchange,
+    pair = pair,
+    clientOrderId = clientOrderId,
+    side = side,
+    markPosition = markPosition,
+    sentQuoteAmount = sentQuoteAmount,
+    sentCoinQty = sentCoinQty,
+    positionId = positionId,
+    reasonMessage = err.localizedMessage ?: err::class.java.simpleName,
+  )
+}

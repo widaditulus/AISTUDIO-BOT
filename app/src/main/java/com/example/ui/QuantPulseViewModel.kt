@@ -47,6 +47,7 @@ import com.example.data.bot.OrderIdentity
 import com.example.data.bot.PendingOrderReconciler
 import com.example.data.bot.PositionRecoveryManager
 import com.example.data.bot.clearSubmittingOrder
+import com.example.data.bot.markPendingReconcileState
 import com.example.data.bot.persistLiveOrderState
 import com.example.data.bot.persistLiveSellOutcome
 import com.example.data.bot.persistOrderIntentBeforePost
@@ -475,10 +476,16 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         )
       }
 
-      if (restoredBot.isRunning && !initialExecConfig.isVpsCloud) {
+      val hasActiveLiveOnInit = restoredBot.openPositions.any { it.isLiveOrder }
+      val hasActivePendingOnInit = restoredBot.pendingOrders.any { it.isActive }
+      if (initialExecConfig.isVpsCloud) {
+        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasActiveLiveOnInit, hasActivePendingOnInit)) {
+          BotTradingForegroundService.stop(getApplication())
+        } else {
+          BotTradingForegroundService.startOrSync(getApplication())
+        }
+      } else if (restoredBot.isRunning || hasActiveLiveOnInit || hasActivePendingOnInit) {
         BotTradingForegroundService.startOrSync(getApplication())
-      } else if (initialExecConfig.isVpsCloud) {
-        BotTradingForegroundService.stop(getApplication())
       }
       if (initialData.settings.alertSettings.pushNotificationsEnabled) {
         CriticalAlertNotifier.ensureHighPriorityChannel(getApplication())
@@ -503,13 +510,25 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
               vpsConnectionError = if (!reactiveConfig.isVpsCloud) null else state.vpsConnectionError,
             )
           }
+          val curBot = _uiState.value.botState
+          val hasLive = curBot.openPositions.any { it.isLiveOrder }
+          val hasPending = curBot.pendingOrders.any { it.isActive }
           if (reactiveConfig.isVpsCloud) {
-            BotTradingForegroundService.stop(getApplication())
+            if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive, hasPending)) {
+              BotTradingForegroundService.stop(getApplication())
+            } else {
+              BotTradingForegroundService.startOrSync(getApplication())
+              ExecutionEngineMode.vpsSwitchBlockReason(hasLive, hasPending)?.let { reason ->
+                _uiState.update { state ->
+                  state.copy(snackbarMessage = state.snackbarMessage ?: reason)
+                }
+              }
+            }
             ensureVpsPollingLoopActive()
           } else {
             vpsPollingJob?.cancel()
             vpsPollingJob = null
-            if (_uiState.value.botState.isRunning) {
+            if (curBot.isRunning || hasLive || hasPending) {
               BotTradingForegroundService.startOrSync(getApplication())
             }
           }
@@ -2073,10 +2092,15 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       return
     }
     if (executionMode == ExecutionEngineMode.VPS_CLOUD) {
-      val hasActiveLive = _uiState.value.botState.openPositions.any { it.isLiveOrder }
-      if (!ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLive)) {
+      val curBot = _uiState.value.botState
+      val hasActiveLive = curBot.openPositions.any { it.isLiveOrder }
+      val hasActivePending = curBot.pendingOrders.any { it.isActive }
+      if (!ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLive, hasActivePending)) {
         _uiState.update {
-          it.copy(snackbarMessage = ExecutionEngineMode.VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG)
+          it.copy(
+            snackbarMessage = ExecutionEngineMode.vpsSwitchBlockReason(hasActiveLive, hasActivePending)
+              ?: ExecutionEngineMode.VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG,
+          )
         }
         return
       }
@@ -2141,13 +2165,20 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         },
       )
       if (executionMode == ExecutionEngineMode.VPS_CLOUD) {
-        val hasLive = _uiState.value.botState.openPositions.any { it.isLiveOrder }
-        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+        val curBot = _uiState.value.botState
+        val hasLive = curBot.openPositions.any { it.isLiveOrder }
+        val hasPending = curBot.pendingOrders.any { it.isActive }
+        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive, hasPending)) {
           BotTradingForegroundService.stop(getApplication())
+        } else {
+          BotTradingForegroundService.startOrSync(getApplication())
         }
         ensureVpsPollingLoopActive()
         syncVpsStateOnce(showFeedback = false)
-      } else if (_uiState.value.botState.isRunning) {
+      } else if (_uiState.value.botState.isRunning ||
+        _uiState.value.botState.openPositions.any { it.isLiveOrder } ||
+        _uiState.value.botState.pendingOrders.any { it.isActive }
+      ) {
         BotTradingForegroundService.startOrSync(getApplication())
       }
       if (autoSyncFees) {
@@ -2885,7 +2916,8 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           }
         }
         val hasLive = currentBot.openPositions.any { it.isLiveOrder }
-        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+        val hasPending = currentBot.pendingOrders.any { it.isActive }
+        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive, hasPending)) {
           BotTradingForegroundService.stop(getApplication())
         }
         val activeRepo = activeTradingRepository(preExec)
@@ -2997,9 +3029,11 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         } else {
           startedOrStopped
         }
+        val hasPendingLocal = updated.pendingOrders.any { it.isActive }
+        val hasLiveLocal = updated.openPositions.any { it.isLiveOrder }
         if (target) {
           BotTradingForegroundService.startOrSync(getApplication())
-        } else {
+        } else if (!hasPendingLocal && !hasLiveLocal) {
           BotTradingForegroundService.stop(getApplication())
         }
         val modeLabel = if (updated.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY) {
@@ -3144,7 +3178,13 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         )
         updated = updated.copy(executionLogs = (listOf(log) + updated.executionLogs).take(40))
         repository.saveBotState(updated)
-        BotTradingForegroundService.stop(getApplication())
+        val hasActivePending = updated.pendingOrders.any { it.isActive }
+        val hasActiveLive = updated.openPositions.any { it.isLiveOrder }
+        if (!hasActivePending && !hasActiveLive) {
+          BotTradingForegroundService.stop(getApplication())
+        } else if (hasActivePending) {
+          BotTradingForegroundService.startOrSync(getApplication())
+        }
         _uiState.update { state ->
           enrichStateWithRiskAndSlots(
             state.copy(
@@ -3155,6 +3195,8 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
                 } else {
                   "Bot dihentikan · antrean tertunda dibatalkan · posisi tetap ditahan"
                 }
+              } else if (hasActivePending) {
+                "Entry baru dihentikan · layanan tetap aktif untuk memantau order pending yang tersisa"
               } else {
                 "Bot dihentikan · posisi tetap ditahan (HOLDING)"
               },
@@ -3359,7 +3401,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
               clientOrderIdOverride = intent.clientOrderId,
             )
             botMutationMutex.withLock {
-              val latest = clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId)
+              val latest = _uiState.value.botState
               val recorded = repository.paperBotEngine.recordLiveSellExecution(
                 currentState = latest,
                 positionId = pos.id,
@@ -3369,8 +3411,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
                 stepSize = dustRules.first,
                 minNotional = dustRules.second,
               )
+              val recordedCleared = clearSubmittingOrder(recorded, intent.clientOrderId)
               val persist = persistLiveSellOutcome(
-                recordedState = recorded,
+                recordedState = recordedCleared,
                 exchange = pos.exchange,
                 pair = pos.pair,
                 positionId = pos.id,
@@ -3425,7 +3468,8 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           }
         }
         val remainingLive = _uiState.value.botState.openPositions.count { it.isLiveOrder }
-        if (remainingLive == 0) {
+        val remainingPending = _uiState.value.botState.pendingOrders.count { it.isActive }
+        if (remainingLive == 0 && remainingPending == 0) {
           BotTradingForegroundService.stop(getApplication())
         }
         botMutationMutex.withLock {
@@ -3489,7 +3533,8 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         val currentBot = _uiState.value.botState
         if (!currentBot.isRunning) {
           val hasLive = currentBot.openPositions.any { it.isLiveOrder }
-          if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+          val hasPending = currentBot.pendingOrders.any { it.isActive }
+          if (!hasLive && !hasPending) {
             BotTradingForegroundService.stop(getApplication())
           }
           return@withLock
@@ -3514,11 +3559,19 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           executionLogs = (listOf(stopLog) + currentBot.executionLogs).take(40),
         )
         repository.saveBotState(updated)
-        BotTradingForegroundService.stop(getApplication())
+        val hasPending = updated.pendingOrders.any { it.isActive }
+        val hasLive = updated.openPositions.any { it.isLiveOrder }
+        if (!hasPending && !hasLive) {
+          BotTradingForegroundService.stop(getApplication())
+        }
         _uiState.update {
           it.copy(
             botState = updated,
-            snackbarMessage = "Bot dihentikan oleh pengguna",
+            snackbarMessage = if (hasPending) {
+              "Bot dihentikan · layanan latar tetap aktif karena masih ada order pending/SUBMITTING"
+            } else {
+              "Bot dihentikan oleh pengguna"
+            },
           )
         }
       }
@@ -3534,7 +3587,8 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       val execConfig = snapshot.executionConfig
       if (!execConfig.isVpsCloud) return@launch
       val hasLive = currentBot.openPositions.any { it.isLiveOrder }
-      if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+      val hasPending = currentBot.pendingOrders.any { it.isActive }
+      if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive, hasPending)) {
         BotTradingForegroundService.stop(getApplication())
       }
       hybridBotRouter.vpsRepository.emergencyStopBot(
@@ -4427,55 +4481,17 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     sentQuoteAmount: Double,
     sentCoinQty: Double,
     positionId: String? = null,
-  ): BotState {
-    val matchedPositionId = openPositions.firstOrNull {
-      it.exchange == exchange && it.pair.equals(pair, ignoreCase = true) && it.isLiveOrder
-    }?.id
-    val resolvedPositionId = positionId
-      ?: if (side.equals("SELL", ignoreCase = true)) matchedPositionId else null
-    val pending = PendingOrder(
-      clientOrderId = clientOrderId,
-      exchange = exchange,
-      pair = pair,
-      side = side.uppercase(),
-      createdAtMillis = System.currentTimeMillis(),
-      sentQuoteAmount = sentQuoteAmount.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
-      sentCoinQty = sentCoinQty.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
-      positionId = resolvedPositionId,
-      status = PendingOrderStatus.PENDING_RECONCILE,
-    )
-    val log = ExecutionLog(
-      id = "log-${System.nanoTime()}",
-      timestamp = CurrencyFormatter.formatWibTimestamp(System.currentTimeMillis()),
-      exchange = exchange,
-      pair = pair,
-      action = "PENDING_RECONCILE",
-      detailId = "$side order $clientOrderId ambigu (I/O/HTTP 5xx). Rekonsiliasi order & saldo ke bursa sebelum retry; posisi lokal tidak dihapus.",
-      feeAmount = 0.0,
-      taxAmount = 0.0,
-      price = 0.0,
-      status = LogStatus.WARNING,
-      isLiveOrder = true,
-    )
-    return copy(
-      openPositions = if (markPosition) {
-        openPositions.map { pos ->
-          if (pos.exchange == exchange &&
-            pos.pair.equals(pair, ignoreCase = true) &&
-            pos.isLiveOrder
-          ) {
-            pos.copy(lastSellGateStatus = "PENDING_RECONCILE")
-          } else {
-            pos
-          }
-        }
-      } else {
-        openPositions
-      },
-      pendingOrders = pendingOrders.filterNot { it.clientOrderId == clientOrderId } + pending,
-      executionLogs = (listOf(log) + executionLogs).take(40),
-    )
-  }
+  ): BotState = markPendingReconcileState(
+    state = this,
+    exchange = exchange,
+    pair = pair,
+    clientOrderId = clientOrderId,
+    side = side,
+    markPosition = markPosition,
+    sentQuoteAmount = sentQuoteAmount,
+    sentCoinQty = sentCoinQty,
+    positionId = positionId,
+  )
 
   /**
    * [K1 + T1] Centralized pre-POST guard for live orders:
@@ -4570,7 +4586,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   private fun isExplicitPrePostOrExchangeRejection(err: Exception): Boolean =
-    err is IllegalStateException || err is IllegalArgumentException || err is SecurityException
+    com.example.data.bot.isExplicitPrePostOrExchangeRejection(err)
 
   private suspend fun clearSubmittingAfterRejection(clientOrderId: String) {
     botMutationMutex.withLock {
@@ -4754,6 +4770,38 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     }
   }
 
+  fun manuallyResolvePendingOrder(
+    clientOrderId: String,
+    reason: String,
+  ) {
+    viewModelScope.launch {
+      var resolved = false
+      botMutationMutex.withLock {
+        val current = _uiState.value.botState
+        val updated = PendingOrderReconciler.resolvePendingManually(
+          state = current,
+          clientOrderId = clientOrderId,
+          reason = reason,
+        )
+        if (updated != current) {
+          repository.saveBotState(updated)
+          resolved = true
+          _uiState.update {
+            enrichStateWithRiskAndSlots(
+              it.copy(
+                botState = updated,
+                snackbarMessage = "Order pending $clientOrderId diselesaikan manual & dicatat ke audit log.",
+              ),
+            )
+          }
+        }
+      }
+      if (resolved) {
+        syncForegroundServiceForCurrentBot()
+      }
+    }
+  }
+
   /**
    * Read-only reconcile of every active PendingOrder. Never sends a new order.
    * Network I/O stays outside [botMutationMutex] and [_uiState.update].
@@ -4832,15 +4880,11 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             )
           }.getOrNull()
           val matchedTrade = historyFetch?.parse?.trades?.any { trade ->
-            val idMatch = OrderIdentity.matches(
-              trade.orderId,
-              "",
-              result.execution?.orderId.orEmpty(),
-              pending.clientOrderId,
+            PendingOrderReconciler.matchesTradeHistoryForNotFoundCheck(
+              pending = pending,
+              trade = trade,
+              exchangeOrderId = result.execution?.orderId.orEmpty(),
             )
-            val timeWindowMatch = trade.timestampMs >= (pending.createdAtMillis - 60_000L) &&
-              trade.side.equals(pending.side, ignoreCase = true)
-            idMatch || timeWindowMatch
           } ?: true
           historyFetch?.isUsable == true && !matchedTrade
         } else {
@@ -5288,16 +5332,17 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       )
       apiErrorRateBreaker.recordPrivateSuccess()
       botMutationMutex.withLock {
-        val latest = clearSubmittingOrder(_uiState.value.botState, clientOrderId)
+        val currentBeforeBook = _uiState.value.botState
         val merged = repository.paperBotEngine.recordLiveSafetyOrderFill(
-          currentState = latest,
+          currentState = currentBeforeBook,
           positionId = pos.id,
           result = result,
           allocationPct = CapitalSplitMath.SAFETY_ORDER_WEIGHTS_PCT[pos.activeTranches],
           settings = snap.settings,
         )
+        val mergedCleared = clearSubmittingOrder(merged, clientOrderId)
         val mergedWithRemainder = attachPartialBuyRemainder(
-          booked = merged,
+          booked = mergedCleared,
           result = result,
           exchange = pos.exchange,
           pair = pos.pair,
@@ -5588,14 +5633,15 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             var persistWarning: String? = null
             botMutationMutex.withLock {
               val executed = repository.paperBotEngine.recordLiveBuyExecution(
-                currentState = clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId),
+                currentState = _uiState.value.botState,
                 result = orderResult,
                 strategy = cfg.strategy,
                 reasonText = "Manual Buy Spot",
                 settings = _uiState.value.settings,
               )
+              val executedCleared = clearSubmittingOrder(executed, intent.clientOrderId)
               val executedWithRemainder = attachPartialBuyRemainder(
-                booked = executed,
+                booked = executedCleared,
                 result = orderResult,
                 exchange = cfg.targetExchange,
                 pair = pairToBuy,
@@ -5863,7 +5909,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             var persistFailed = false
             botMutationMutex.withLock {
               val freshBotState = repository.paperBotEngine.updatePositionsWithLivePrices(
-                clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId),
+                _uiState.value.botState,
                 livePricesByKey,
                 _uiState.value.settings,
                 bestBidAskByKey,
@@ -5877,8 +5923,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
                 stepSize = dustRules.first,
                 minNotional = dustRules.second,
               )
+              val recordedCleared = clearSubmittingOrder(recorded, intent.clientOrderId)
               val persist = persistLiveSellOutcome(
-                recordedState = recorded,
+                recordedState = recordedCleared,
                 exchange = pos.exchange,
                 pair = pos.pair,
                 positionId = positionId,
@@ -6147,7 +6194,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             var persistFailed = false
             botMutationMutex.withLock {
               val freshBotState = repository.paperBotEngine.updatePositionsWithLivePrices(
-                clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId),
+                _uiState.value.botState,
                 livePricesByKey,
                 _uiState.value.settings,
                 bestBidAskByKey,
@@ -6161,8 +6208,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
                 stepSize = dustRules.first,
                 minNotional = dustRules.second,
               )
+              val recordedCleared = clearSubmittingOrder(recorded, intent.clientOrderId)
               val persist = persistLiveSellOutcome(
-                recordedState = recorded,
+                recordedState = recordedCleared,
                 exchange = target.exchange,
                 pair = target.pair,
                 positionId = positionId,
@@ -7476,7 +7524,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         exchangesToRefreshBalance += pos.exchange
         botMutationMutex.withLock {
           val latest = repository.paperBotEngine.updatePositionsWithLivePrices(
-            clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId),
+            _uiState.value.botState,
             livePricesByKey,
             _uiState.value.settings,
           )
@@ -7489,8 +7537,9 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             stepSize = dustRules.first,
             minNotional = dustRules.second,
           )
-          val updated = recorded.copy(
-            openPositions = recorded.openPositions.map { p ->
+          val recordedCleared = clearSubmittingOrder(recorded, intent.clientOrderId)
+          val updated = recordedCleared.copy(
+            openPositions = recordedCleared.openPositions.map { p ->
               if (p.id == pos.id) {
                 p.copy(
                   sellFailureCount = 0,
@@ -7925,17 +7974,17 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
                 apiErrorRateBreaker.recordPrivateSuccess()
                 exchangesToRefreshBalance += cfg.targetExchange
                 botMutationMutex.withLock {
-                  val fresh = clearSubmittingOrder(_uiState.value.botState, intent.clientOrderId)
                   val executed = repository.paperBotEngine.recordLiveBuyExecution(
-                    currentState = fresh,
+                    currentState = _uiState.value.botState,
                     result = buyRes,
                     strategy = cfg.strategy,
                     reasonText = signal.reasonId,
                     settings = _uiState.value.settings,
                     customStopLossPrice = signal.customStopLossPrice ?: analysis.smcStructure?.sweepStopLossPrice,
                   )
+                  val executedCleared = clearSubmittingOrder(executed, intent.clientOrderId)
                   val executedWithRemainder = attachPartialBuyRemainder(
-                    booked = executed,
+                    booked = executedCleared,
                     result = buyRes,
                     exchange = cfg.targetExchange,
                     pair = analysis.symbol,
@@ -9210,9 +9259,10 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
   private fun syncForegroundServiceForCurrentBot() {
     val state = _uiState.value
     val hasActiveLive = state.botState.openPositions.any { it.isLiveOrder }
+    val hasActivePending = state.botState.pendingOrders.any { it.isActive }
     val shouldStopForVps = state.executionConfig.isVpsCloud &&
-      ExecutionEngineMode.shouldStopForegroundServiceForVps(hasActiveLive)
-    if (shouldStopForVps || (!state.botState.isRunning && !hasActiveLive)) {
+      ExecutionEngineMode.shouldStopForegroundServiceForVps(hasActiveLive, hasActivePending)
+    if (shouldStopForVps || (!state.botState.isRunning && !hasActiveLive && !hasActivePending)) {
       BotTradingForegroundService.stop(getApplication())
     } else {
       BotTradingForegroundService.startOrSync(getApplication())

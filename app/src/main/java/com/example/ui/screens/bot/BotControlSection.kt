@@ -141,6 +141,8 @@ import com.example.model.MarketAnalysisState
 import com.example.model.MarketRegime
 import com.example.model.MarketVerdict
 import com.example.model.OpenPosition
+import com.example.model.PendingOrder
+import com.example.model.PendingOrderStatus
 import com.example.model.PortfolioStats
 import com.example.model.RiskDashboardMetrics
 import com.example.model.ScalpingStrategy
@@ -749,6 +751,7 @@ fun BotMasterControlCard(
   onAutoAllocateCapital: () -> Unit,
   onSwitchToBearishDefensive: () -> Unit,
   onReconcilePendingOrders: () -> Unit = {},
+  onRequestManualResolvePendingOrder: (PendingOrder) -> Unit = {},
   detectedExternalTrades: List<ExternalTradeRecord> = emptyList(),
   onAdoptExternalTrade: (ExternalTradeRecord) -> Unit = {},
   onIgnoreExternalTrade: (ExternalTradeRecord) -> Unit = {},
@@ -900,6 +903,110 @@ fun BotMasterControlCard(
           text = "Rekonsiliasi Order Pending",
           softWrap = true,
         )
+      }
+
+      val activePendings = botState.pendingOrders.filter { it.isActive }
+      if (activePendings.isNotEmpty()) {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(AmberSignalSoft)
+            .border(1.dp, AmberSignal.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+            .padding(10.dp)
+            .testTag("active_pending_orders_section"),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = "Order Tertunda Aktif (${activePendings.size})",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = AmberSignal,
+            softWrap = true,
+          )
+          activePendings.forEach { pending ->
+            val quote = pending.exchange.quoteCurrencyForPair(pending.pair)
+            val statusColor = when (pending.status) {
+              PendingOrderStatus.RECONCILE_FAILED -> BearishRose
+              PendingOrderStatus.UNCERTAIN, PendingOrderStatus.SUBMITTING -> AmberSignal
+              else -> Ema21Cyan
+            }
+            val amountLabel = buildString {
+              if (pending.sentQuoteAmount > 0.0) {
+                append(CurrencyFormatter.formatPrice(pending.sentQuoteAmount, quote))
+              }
+              if (pending.sentCoinQty > 0.0) {
+                if (isNotEmpty()) append(" · ")
+                append("${CurrencyFormatter.formatCoinQty(pending.sentCoinQty)} koin")
+              }
+            }
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(CardSurface)
+                .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
+                .padding(8.dp)
+                .testTag("pending_order_item_${pending.clientOrderId}"),
+              verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text(
+                  text = "${pending.pair} · ${pending.side} (${pending.exchange.displayName})",
+                  style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                  color = TextPrimary,
+                  modifier = Modifier.weight(1f).padding(end = 6.dp),
+                  softWrap = true,
+                )
+                Box(
+                  modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(statusColor.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                  Text(
+                    text = pending.status.name,
+                    style = MonoTabularStyle.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                    color = statusColor,
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
+              }
+              Text(
+                text = "ID: ${pending.clientOrderId}" + if (amountLabel.isNotBlank()) " · $amountLabel" else "",
+                style = MonoTabularStyle.copy(fontSize = 11.sp),
+                color = TextSecondary,
+                softWrap = true,
+              )
+              if (pending.lastMessage.isNotBlank()) {
+                Text(
+                  text = pending.lastMessage,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = TextSecondary,
+                  softWrap = true,
+                )
+              }
+              OutlinedButton(
+                onClick = { onRequestManualResolvePendingOrder(pending) },
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(min = 48.dp)
+                  .testTag("resolve_pending_order_button_${pending.clientOrderId}"),
+              ) {
+                Text(
+                  text = "Selesaikan Manual",
+                  color = AmberSignal,
+                  fontWeight = FontWeight.Bold,
+                  softWrap = true,
+                )
+              }
+            }
+          }
+        }
       }
     }
 

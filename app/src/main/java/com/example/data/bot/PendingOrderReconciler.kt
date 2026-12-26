@@ -7,10 +7,12 @@ import com.example.data.network.SpotOrderCancelResult
 import com.example.model.AppSettings
 import com.example.model.BotState
 import com.example.model.ExecutionLog
+import com.example.model.ExternalTradeRecord
 import com.example.model.LogStatus
 import com.example.model.PendingOrder
 import com.example.model.PendingOrderStatus
 import com.example.util.CurrencyFormatter
+import kotlin.math.abs
 
 /**
  * Pure state application for PendingOrder reconciliation.
@@ -669,5 +671,104 @@ object PendingOrderReconciler {
       isLiveOrder = true,
     )
     return copy(executionLogs = (listOf(log) + executionLogs).take(40))
+  }
+
+  /**
+   * Specific trade history matcher for NOT_FOUND confirmation:
+   * - Never blocks merely because another manual same-direction trade occurred in the time window.
+   * - Matches by explicit exchange orderId/clientOrderId identity first.
+   * - Only when exchange trade history omits orderId ([ExternalTradeRecord.orderId] is blank),
+   *   requires strict side + bounded time window + tight quote/qty precision tolerance (<= 2%).
+   */
+  fun matchesTradeHistoryForNotFoundCheck(
+    pending: PendingOrder,
+    trade: ExternalTradeRecord,
+    exchangeOrderId: String = "",
+    toleranceRatio: Double = 0.02,
+  ): Boolean {
+    if (trade.exchange != pending.exchange) return false
+    if (!trade.pair.equals(pending.pair, ignoreCase = true)) return false
+    if (!trade.side.equals(pending.side, ignoreCase = true)) return false
+
+    val idMatch = OrderIdentity.matches(trade.orderId, "", exchangeOrderId, pending.clientOrderId) ||
+      (trade.orderId.isNotBlank() && trade.orderId == pending.clientOrderId)
+    if (idMatch) {
+      return true
+    }
+
+    // Only fall back to strict amount+window matching when exchange did not supply an orderId.
+    if (trade.orderId.isNotBlank()) return false
+
+    val minTs = (pending.createdAtMillis - NOT_FOUND_GRACE_PERIOD_MS).coerceAtLeast(0L)
+    val maxTs = pending.createdAtMillis + 300_000L
+    if (trade.timestampMs !in minTs..maxTs) return false
+
+    val tradeQty = trade.grossBaseQty.toDouble()
+    val tradePrice = trade.price.toDouble()
+    val tradeQuote = if (tradeQty.isFinite() && tradePrice.isFinite() && tradeQty > 0.0 && tradePrice > 0.0) {
+      tradeQty * tradePrice
+    } else {
+      0.0
+    }
+    val safeTol = toleranceRatio.coerceIn(0.001, 0.1)
+
+    return if (pending.side.equals("BUY", ignoreCase = true)) {
+      when {
+        pending.sentQuoteAmount > 0.0 && tradeQuote > 0.0 -> {
+          val allowedDelta = maxOf(pending.sentQuoteAmount * safeTol, 1e-8)
+          abs(tradeQuote - pending.sentQuoteAmount) <= allowedDelta
+        }
+        pending.sentCoinQty > 0.0 && tradeQty > 0.0 -> {
+          val allowedDelta = maxOf(pending.sentCoinQty * safeTol, 1e-10)
+          abs(tradeQty - pending.sentCoinQty) <= allowedDelta
+        }
+        else -> false
+      }
+    } else {
+      when {
+        pending.sentCoinQty > 0.0 && tradeQty > 0.0 -> {
+          val allowedDelta = maxOf(pending.sentCoinQty * safeTol, 1e-10)
+          abs(tradeQty - pending.sentCoinQty) <= allowedDelta
+        }
+        pending.sentQuoteAmount > 0.0 && tradeQuote > 0.0 -> {
+          val allowedDelta = maxOf(pending.sentQuoteAmount * safeTol, 1e-8)
+          abs(tradeQuote - pending.sentQuoteAmount) <= allowedDelta
+        }
+        else -> false
+      }
+    }
+  }
+
+  /**
+   * Manually resolves a stuck/UNCERTAIN/RECONCILE_FAILED pending order after operator confirmation,
+   * recording an explicit audit log entry before removing the local pending block.
+   */
+  fun resolvePendingManually(
+    state: BotState,
+    clientOrderId: String,
+    reason: String,
+    nowMillis: Long = System.currentTimeMillis(),
+  ): BotState {
+    val pending = state.pendingOrders.firstOrNull { it.clientOrderId == clientOrderId } ?: return state
+    val cleanReason = reason.trim().ifBlank {
+      "Diselesaikan manual oleh pengguna setelah verifikasi di bursa."
+    }
+    val auditLog = ExecutionLog(
+      id = "log-${System.nanoTime()}",
+      timestamp = CurrencyFormatter.formatWibTimestamp(nowMillis),
+      exchange = pending.exchange,
+      pair = pending.pair,
+      action = "PENYELESAIAN_PENDING_MANUAL",
+      detailId = "${pending.clientOrderId} (${pending.side} ${pending.pair}, status=${pending.status.name}): $cleanReason",
+      feeAmount = 0.0,
+      taxAmount = 0.0,
+      price = pending.limitPrice.takeIf { it.isFinite() && it > 0.0 } ?: 0.0,
+      status = LogStatus.WARNING,
+      isLiveOrder = true,
+    )
+    return state.copy(
+      pendingOrders = state.pendingOrders.filterNot { it.clientOrderId == clientOrderId },
+      executionLogs = (listOf(auditLog) + state.executionLogs).take(40),
+    )
   }
 }

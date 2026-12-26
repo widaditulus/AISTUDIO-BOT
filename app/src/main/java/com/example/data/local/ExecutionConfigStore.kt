@@ -39,14 +39,30 @@ enum class ExecutionEngineMode(
     const val VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG =
       "Tidak dapat beralih ke Mode VPS (Pemantauan Saja) selama masih ada posisi live_spot aktif. Tutup posisi live atau tetap di Mode Lokal HP."
 
+    const val VPS_SWITCH_BLOCKED_PENDING_ORDERS_MSG =
+      "Tidak dapat beralih ke Mode VPS (Pemantauan Saja) selama masih ada order tertunda (pending/SUBMITTING) aktif. Rekonsiliasi order dulu atau tetap di Mode Lokal HP."
+
     fun fromId(raw: String?): ExecutionEngineMode =
       entries.firstOrNull { it.id.equals(raw?.trim(), ignoreCase = true) } ?: LOCAL_DEVICE
 
-    fun canSwitchToVpsCloud(hasActiveLiveSpotPositions: Boolean): Boolean =
-      !hasActiveLiveSpotPositions
+    fun canSwitchToVpsCloud(
+      hasActiveLiveSpotPositions: Boolean,
+      hasActivePendingOrders: Boolean = false,
+    ): Boolean = !hasActiveLiveSpotPositions && !hasActivePendingOrders
 
-    fun shouldStopForegroundServiceForVps(hasActiveLiveSpotPositions: Boolean): Boolean =
-      !hasActiveLiveSpotPositions
+    fun shouldStopForegroundServiceForVps(
+      hasActiveLiveSpotPositions: Boolean,
+      hasActivePendingOrders: Boolean = false,
+    ): Boolean = !hasActiveLiveSpotPositions && !hasActivePendingOrders
+
+    fun vpsSwitchBlockReason(
+      hasActiveLiveSpotPositions: Boolean,
+      hasActivePendingOrders: Boolean = false,
+    ): String? = when {
+      hasActiveLiveSpotPositions -> VPS_SWITCH_BLOCKED_LIVE_OPEN_MSG
+      hasActivePendingOrders -> VPS_SWITCH_BLOCKED_PENDING_ORDERS_MSG
+      else -> null
+    }
   }
 }
 

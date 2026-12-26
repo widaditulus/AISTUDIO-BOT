@@ -7,10 +7,13 @@ import com.example.data.bot.NewEntrySafetyGate
 import com.example.data.bot.PaperTradingBotEngine
 import com.example.data.bot.PendingOrderReconciler
 import com.example.data.bot.clearSubmittingOrder
+import com.example.data.bot.handleSubmittingOrderException
+import com.example.data.bot.isExplicitPrePostOrExchangeRejection
 import com.example.data.bot.persistOrderIntentBeforePost
 import com.example.data.local.ExchangeApiCredentials
 import com.example.data.local.ExecutionEngineMode
 import com.example.data.network.AmbiguousOrderException
+import com.example.data.network.InvalidOrderExecutionException
 import com.example.data.network.LiveSpotTradingClient
 import com.example.data.network.OrderReconcileOutcome
 import com.example.data.network.OrderReconcileResult
@@ -434,5 +437,81 @@ class AuditRemediationTest {
       detail = "",
     )
     assertFalse(throttled.shouldNotify)
+  }
+
+  @Test
+  fun k3_vpsModeAndForegroundServiceBlockedWhenActiveOrSubmittingPendingOrdersExist() {
+    assertFalse(
+      ExecutionEngineMode.canSwitchToVpsCloud(
+        hasActiveLiveSpotPositions = false,
+        hasActivePendingOrders = true,
+      ),
+    )
+    assertFalse(
+      ExecutionEngineMode.shouldStopForegroundServiceForVps(
+        hasActiveLiveSpotPositions = false,
+        hasActivePendingOrders = true,
+      ),
+    )
+    assertTrue(
+      ExecutionEngineMode.canSwitchToVpsCloud(
+        hasActiveLiveSpotPositions = false,
+        hasActivePendingOrders = false,
+      ),
+    )
+    assertTrue(
+      ExecutionEngineMode.shouldStopForegroundServiceForVps(
+        hasActiveLiveSpotPositions = false,
+        hasActivePendingOrders = false,
+      ),
+    )
+    assertEquals(
+      ExecutionEngineMode.VPS_SWITCH_BLOCKED_PENDING_ORDERS_MSG,
+      ExecutionEngineMode.vpsSwitchBlockReason(
+        hasActiveLiveSpotPositions = false,
+        hasActivePendingOrders = true,
+      ),
+    )
+  }
+
+  @Test
+  fun k1_invalidOrderExecutionException_notTreatedAsRejection_andPromotesSubmittingToPendingReconcile() {
+    val invalidErr = InvalidOrderExecutionException("Hasil order BUY tidak valid; jangan bersihkan SUBMITTING")
+    val asThrowable: Throwable = invalidErr
+    assertFalse(asThrowable is IllegalStateException)
+    assertFalse(isExplicitPrePostOrExchangeRejection(invalidErr))
+    assertTrue(isExplicitPrePostOrExchangeRejection(IllegalStateException("Insufficient balance")))
+
+    val submitting = PendingOrder(
+      clientOrderId = "cid-sub-invalid-1",
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      side = "BUY",
+      createdAtMillis = 12_345L,
+      sentQuoteAmount = 100.0,
+      status = PendingOrderStatus.SUBMITTING,
+    )
+    val initialState = BotState(
+      executionMode = BotExecutionMode.LIVE_SPOT_TRADE_ONLY,
+      pendingOrders = listOf(submitting),
+    )
+
+    val promoted = handleSubmittingOrderException(
+      state = initialState,
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      clientOrderId = "cid-sub-invalid-1",
+      side = "BUY",
+      markPosition = false,
+      sentQuoteAmount = 100.0,
+      sentCoinQty = 0.0,
+      err = invalidErr,
+    )
+
+    assertEquals(1, promoted.pendingOrders.size)
+    val updatedPending = promoted.pendingOrders.single()
+    assertEquals("cid-sub-invalid-1", updatedPending.clientOrderId)
+    assertEquals(PendingOrderStatus.PENDING_RECONCILE, updatedPending.status)
+    assertEquals(12_345L, updatedPending.createdAtMillis)
   }
 }

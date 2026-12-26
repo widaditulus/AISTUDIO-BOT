@@ -135,6 +135,7 @@ import com.example.model.MarketAnalysisState
 import com.example.model.MarketRegime
 import com.example.model.MarketVerdict
 import com.example.model.OpenPosition
+import com.example.model.PendingOrder
 import com.example.model.PortfolioStats
 import com.example.model.RiskDashboardMetrics
 import com.example.model.ScalpingStrategy
@@ -2309,6 +2310,136 @@ private fun AssetStatusMiniPill(
       maxLines = 1,
     )
   }
+}
+
+@Composable
+fun ManualPendingResolveConfirmationDialog(
+  pendingOrder: PendingOrder,
+  onConfirm: (reason: String) -> Unit,
+  onDismiss: () -> Unit,
+) {
+  var reasonText by remember(pendingOrder.clientOrderId) {
+    mutableStateOf("Sudah diverifikasi di riwayat bursa; order tidak aktif")
+  }
+  val quote = pendingOrder.exchange.quoteCurrencyForPair(pendingOrder.pair)
+  val nominalText = buildString {
+    if (pendingOrder.sentQuoteAmount > 0.0) {
+      append(CurrencyFormatter.formatPrice(pendingOrder.sentQuoteAmount, quote))
+    }
+    if (pendingOrder.sentCoinQty > 0.0) {
+      if (isNotEmpty()) append(" · ")
+      append("${CurrencyFormatter.formatCoinQty(pendingOrder.sentCoinQty)} koin")
+    }
+  }.ifBlank { "-" }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    containerColor = CardSurface,
+    title = {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Icon(
+          imageVector = Icons.Default.WarningAmber,
+          contentDescription = "Peringatan penyelesaian manual order pending",
+          tint = AmberSignal,
+        )
+        Text(
+          text = "Selesaikan Order Pending Manual",
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          color = TextPrimary,
+        )
+      }
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          text = "Pastikan Anda sudah memeriksa riwayat order dan saldo di ${pendingOrder.exchange.displayName} sebelum membuka blokir lokal ini. Tindakan ini dicatat ke audit log.",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+          softWrap = true,
+        )
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(ElevatedSurface)
+            .border(1.dp, BorderSubtle, RoundedCornerShape(8.dp))
+            .padding(10.dp),
+          verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+          Text(
+            text = "${pendingOrder.pair} · ${pendingOrder.side} (${pendingOrder.exchange.displayName})",
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+            color = TextPrimary,
+          )
+          Text(
+            text = "Status: ${pendingOrder.status.name}",
+            style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            color = AmberSignal,
+          )
+          Text(
+            text = "Client Order ID: ${pendingOrder.clientOrderId}",
+            style = MonoTabularStyle.copy(fontSize = 11.sp),
+            color = TextSecondary,
+            softWrap = true,
+          )
+          Text(
+            text = "Nominal/Qty: $nominalText",
+            style = MonoTabularStyle.copy(fontSize = 11.sp),
+            color = TextSecondary,
+          )
+          if (pendingOrder.lastMessage.isNotBlank()) {
+            Text(
+              text = "Catatan: ${pendingOrder.lastMessage}",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextSecondary,
+              softWrap = true,
+            )
+          }
+        }
+        OutlinedTextField(
+          value = reasonText,
+          onValueChange = { reasonText = it },
+          label = { Text("Alasan Penyelesaian (Wajib)") },
+          singleLine = false,
+          maxLines = 3,
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = AmberSignal,
+            unfocusedBorderColor = BorderSubtle,
+            focusedTextColor = TextPrimary,
+            unfocusedTextColor = TextPrimary,
+          ),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("manual_resolve_pending_reason_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirm(reasonText.trim()) },
+        enabled = reasonText.isNotBlank(),
+        colors = ButtonDefaults.buttonColors(containerColor = AmberSignal, contentColor = ObsidianBg),
+        modifier = Modifier
+          .heightIn(min = 48.dp)
+          .testTag("confirm_manual_resolve_pending_button"),
+      ) {
+        Text("Konfirmasi Selesai", fontWeight = FontWeight.Bold)
+      }
+    },
+    dismissButton = {
+      TextButton(
+        onClick = onDismiss,
+        modifier = Modifier
+          .heightIn(min = 48.dp)
+          .testTag("cancel_manual_resolve_pending_button"),
+      ) {
+        Text("Batal", color = TextMuted)
+      }
+    },
+  )
 }
 
 

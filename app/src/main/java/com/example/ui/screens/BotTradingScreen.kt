@@ -60,6 +60,7 @@ import com.example.model.LiveApiConnectionStatus
 import com.example.model.MacroDirection
 import com.example.model.MacroTimeframe
 import com.example.model.MarketVerdict
+import com.example.model.PendingOrder
 import com.example.model.ScalpingStrategy
 import com.example.model.ShortTimeframe
 import com.example.model.VirtualWallets
@@ -97,6 +98,7 @@ import com.example.ui.screens.bot.ExecutionLogsSection
 import com.example.ui.screens.bot.KontrolActivePositionsCard
 import com.example.ui.screens.bot.KontrolCollapsibleSectionHeader
 import com.example.ui.screens.bot.LockedRecoveryBannerCard
+import com.example.ui.screens.bot.ManualPendingResolveConfirmationDialog
 import com.example.ui.screens.bot.NoLossHealthCard
 import com.example.ui.screens.bot.OpenPositionsSection
 import com.example.ui.screens.bot.OrphanHoldingsCard
@@ -161,6 +163,7 @@ fun BotTradingScreen(
   onClosePositionNow: (String) -> Unit,
   onRefreshLiveHoldings: () -> Unit,
   onReconcilePendingOrders: () -> Unit = {},
+  onManualResolvePendingOrder: (clientOrderId: String, reason: String) -> Unit = { _, _ -> },
   onAdoptExternalTrade: (ExternalTradeRecord) -> Unit = {},
   onIgnoreExternalTrade: (ExternalTradeRecord) -> Unit = {},
   onOpenPolicyMonitor: () -> Unit,
@@ -199,6 +202,7 @@ fun BotTradingScreen(
 ) {
   var isAssetSheetOpen by remember { mutableStateOf(false) }
   var isRiskSettingsSheetOpen by remember { mutableStateOf(false) }
+  var pendingOrderToManuallyResolve by remember { mutableStateOf<PendingOrder?>(null) }
   var isRiskSectionExpanded by rememberSaveable { mutableStateOf(false) }
   var isAccountSectionExpanded by rememberSaveable { mutableStateOf(false) }
   var isPairsSectionExpanded by rememberSaveable { mutableStateOf(false) }
@@ -924,6 +928,7 @@ fun BotTradingScreen(
               onAutoAllocateCapital = onAutoAllocateBotCapital,
               onSwitchToBearishDefensive = onSwitchToBearishDefensive,
               onReconcilePendingOrders = onReconcilePendingOrders,
+              onRequestManualResolvePendingOrder = { pendingOrderToManuallyResolve = it },
               detectedExternalTrades = detectedExternalTrades,
               onAdoptExternalTrade = onAdoptExternalTrade,
               onIgnoreExternalTrade = onIgnoreExternalTrade,
@@ -1145,6 +1150,17 @@ fun BotTradingScreen(
       onClosePositionNow = onClosePositionNow,
       onRequestToggleBot = onRequestToggleBot,
       onDismiss = onCloseBotLiveScreen,
+    )
+  }
+
+  pendingOrderToManuallyResolve?.let { targetPending ->
+    ManualPendingResolveConfirmationDialog(
+      pendingOrder = targetPending,
+      onConfirm = { reason ->
+        onManualResolvePendingOrder(targetPending.clientOrderId, reason)
+        pendingOrderToManuallyResolve = null
+      },
+      onDismiss = { pendingOrderToManuallyResolve = null },
     )
   }
 }

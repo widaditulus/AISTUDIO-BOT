@@ -70,7 +70,7 @@ data class LiveOrderExecutionResult(
 class InvalidOrderExecutionException(
   message: String,
   cause: Throwable? = null,
-) : IllegalStateException(message, cause)
+) : Exception(message, cause)
 
 /** Exchange explicitly confirmed no fill (e.g. EXPIRED/CANCELED with executedQty=0). */
 class DefinitiveNoFillException(message: String) : IllegalStateException(message)
@@ -1514,6 +1514,8 @@ class LiveSpotTradingClient(
         throw ts.original
       } catch (sec: SecurityException) {
         throw sec
+      } catch (inv: InvalidOrderExecutionException) {
+        throw AmbiguousOrderException(Exchange.BINANCE, pair, clientOrderId, inv)
       } catch (stateErr: IllegalStateException) {
         throw stateErr
       } catch (ioErr: Exception) {
@@ -1838,6 +1840,8 @@ class LiveSpotTradingClient(
       }
     } catch (amb: AmbiguousOrderException) {
       throw amb
+    } catch (inv: InvalidOrderExecutionException) {
+      throw AmbiguousOrderException(Exchange.INDODAX, pair, clientOrderId, inv)
     } catch (rejected: IllegalStateException) {
       throw rejected
     } catch (other: Exception) {
@@ -2064,6 +2068,8 @@ class LiveSpotTradingClient(
       }
     } catch (amb: AmbiguousOrderException) {
       throw amb
+    } catch (inv: InvalidOrderExecutionException) {
+      throw AmbiguousOrderException(Exchange.HTX, pair, clientOrderId, inv)
     } catch (rejected: IllegalStateException) {
       throw rejected
     } catch (other: Exception) {

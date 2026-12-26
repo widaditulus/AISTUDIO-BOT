@@ -16,9 +16,13 @@ import com.example.model.BotConfig
 import com.example.model.BotExecutionMode
 import com.example.model.BotState
 import com.example.model.Exchange
+import com.example.model.ExternalTradeRecord
+import com.example.model.OpenPosition
 import com.example.model.PendingOrder
+import com.example.model.PendingOrderStatus
 import com.example.model.SpotAssetHolding
 import com.example.model.VirtualWallets
+import java.math.BigDecimal
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -357,5 +361,173 @@ class PendingOrderReconciliationTest {
       assertEquals(ex, err.exchange)
       assertEquals("BTC/USDT", err.pair)
     }
+  }
+
+  @Test
+  fun reconcileSubmittingOrder_buyAndSell_idempotentWithoutDuplicates() {
+    val submittingBuy = PendingOrder(
+      clientOrderId = "qp-sub-buy-1",
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      side = "BUY",
+      createdAtMillis = 1_000L,
+      sentQuoteAmount = 100.0,
+      status = PendingOrderStatus.SUBMITTING,
+    )
+    val buyExec = LiveOrderExecutionResult(
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      side = "BUY",
+      orderId = "ex-buy-1",
+      executedPrice = 100.0,
+      executedCoinQty = 1.0,
+      quoteTotal = 100.0,
+      estimatedFee = 0.1,
+      estimatedTax = 0.0,
+      clientOrderId = "qp-sub-buy-1",
+    )
+    val buyStart = BotState(
+      executionMode = BotExecutionMode.LIVE_SPOT_TRADE_ONLY,
+      wallets = VirtualWallets(usdtAvailable = 1_000.0, usdtInitialCapital = 1_000.0),
+      pendingOrders = listOf(submittingBuy),
+    )
+    val buyResult = OrderReconcileResult(OrderReconcileOutcome.FILLED, buyExec, "filled")
+    val afterBuyOnce = PendingOrderReconciler.applyResult(buyStart, "qp-sub-buy-1", buyResult, engine, settings)
+    val afterBuyTwice = PendingOrderReconciler.applyResult(afterBuyOnce, "qp-sub-buy-1", buyResult, engine, settings)
+
+    assertEquals(1, afterBuyOnce.openPositions.size)
+    assertTrue(afterBuyOnce.pendingOrders.isEmpty())
+    assertEquals(afterBuyOnce, afterBuyTwice)
+
+    val livePos = afterBuyOnce.openPositions.single()
+    val submittingSell = PendingOrder(
+      clientOrderId = "qp-sub-sell-1",
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      side = "SELL",
+      createdAtMillis = 2_000L,
+      sentCoinQty = 1.0,
+      positionId = livePos.id,
+      status = PendingOrderStatus.SUBMITTING,
+    )
+    val sellExec = LiveOrderExecutionResult(
+      exchange = Exchange.BINANCE,
+      pair = "BTC/USDT",
+      side = "SELL",
+      orderId = "ex-sell-1",
+      executedPrice = 110.0,
+      executedCoinQty = 1.0,
+      quoteTotal = 110.0,
+      estimatedFee = 0.11,
+      estimatedTax = 0.0,
+      clientOrderId = "qp-sub-sell-1",
+    )
+    val sellStart = afterBuyOnce.copy(pendingOrders = listOf(submittingSell))
+    val sellResult = OrderReconcileResult(OrderReconcileOutcome.FILLED, sellExec, "filled")
+    val afterSellOnce = PendingOrderReconciler.applyResult(sellStart, "qp-sub-sell-1", sellResult, engine, settings)
+    val afterSellTwice = PendingOrderReconciler.applyResult(afterSellOnce, "qp-sub-sell-1", sellResult, engine, settings)
+
+    assertTrue(afterSellOnce.openPositions.isEmpty())
+    assertEquals(1, afterSellOnce.closedTrades.size)
+    assertTrue(afterSellOnce.pendingOrders.isEmpty())
+    assertEquals(afterSellOnce, afterSellTwice)
+  }
+
+  @Test
+  fun notFoundTradeHistoryMatch_ignoresUnrelatedManualSameDirectionTrade() {
+    val pending = PendingOrder(
+      clientOrderId = "qp-pending-buy-99",
+      exchange = Exchange.INDODAX,
+      pair = "BTC/IDR",
+      side = "BUY",
+      createdAtMillis = 100_000L,
+      sentQuoteAmount = 500_000.0,
+      status = PendingOrderStatus.UNCERTAIN,
+    )
+    // Case 1: Manual same-direction trade on same pair within time window, different exchange orderId.
+    val manualTradeWithOrderId = ExternalTradeRecord(
+      exchange = Exchange.INDODAX,
+      pair = "BTC/IDR",
+      side = "BUY",
+      price = BigDecimal("1000000000"),
+      grossBaseQty = BigDecimal("0.0005"),
+      netBaseQty = BigDecimal("0.0005"),
+      feeBase = BigDecimal.ZERO,
+      feeQuote = BigDecimal.ZERO,
+      feeCurrency = "IDR",
+      timestampMs = 105_000L,
+      orderId = "manual-idx-order-777",
+      tradeId = "t-1",
+    )
+    assertFalse(
+      PendingOrderReconciler.matchesTradeHistoryForNotFoundCheck(
+        pending = pending,
+        trade = manualTradeWithOrderId,
+        exchangeOrderId = "",
+      ),
+    )
+
+    // Case 2: Exchange omitted orderId, but manual trade has different quote amount (250k vs 500k).
+    val manualTradeBlankIdWrongAmount = manualTradeWithOrderId.copy(
+      orderId = "",
+      grossBaseQty = BigDecimal("0.00025"),
+      netBaseQty = BigDecimal("0.00025"),
+    )
+    assertFalse(
+      PendingOrderReconciler.matchesTradeHistoryForNotFoundCheck(
+        pending = pending,
+        trade = manualTradeBlankIdWrongAmount,
+        exchangeOrderId = "",
+      ),
+    )
+
+    // Case 3: Blank orderId with exact matching side + window + quote amount within tolerance -> matches.
+    val matchingBlankIdTrade = manualTradeWithOrderId.copy(orderId = "")
+    assertTrue(
+      PendingOrderReconciler.matchesTradeHistoryForNotFoundCheck(
+        pending = pending,
+        trade = matchingBlankIdTrade,
+        exchangeOrderId = "",
+      ),
+    )
+
+    // Case 4: Matching client/exchange orderId -> matches regardless.
+    val matchingIdTrade = manualTradeWithOrderId.copy(orderId = "qp-pending-buy-99")
+    assertTrue(
+      PendingOrderReconciler.matchesTradeHistoryForNotFoundCheck(
+        pending = pending,
+        trade = matchingIdTrade,
+        exchangeOrderId = "",
+      ),
+    )
+  }
+
+  @Test
+  fun manualResolvePendingOrder_clearsPendingAndWritesAuditLog() {
+    val stuck = PendingOrder(
+      clientOrderId = "qp-stuck-1",
+      exchange = Exchange.BINANCE,
+      pair = "SOL/USDT",
+      side = "BUY",
+      createdAtMillis = 10_000L,
+      sentQuoteAmount = 50.0,
+      status = PendingOrderStatus.UNCERTAIN,
+      lastMessage = "NOT_FOUND 3/3 · menunggu kecocokan riwayat",
+    )
+    val state = BotState(
+      executionMode = BotExecutionMode.LIVE_SPOT_TRADE_ONLY,
+      pendingOrders = listOf(stuck),
+    )
+    val resolved = PendingOrderReconciler.resolvePendingManually(
+      state = state,
+      clientOrderId = "qp-stuck-1",
+      reason = "Diverifikasi di Binance: order tidak ada",
+      nowMillis = 50_000L,
+    )
+    assertTrue(resolved.pendingOrders.isEmpty())
+    val log = resolved.executionLogs.first()
+    assertEquals("PENYELESAIAN_PENDING_MANUAL", log.action)
+    assertTrue(log.detailId.contains("qp-stuck-1"))
+    assertTrue(log.detailId.contains("Diverifikasi di Binance: order tidak ada"))
   }
 }

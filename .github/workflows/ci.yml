@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  backend-tests:
+    name: Backend Tests & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies and test tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pytest ruff
+
+      - name: Run Ruff lint on backend
+        run: ruff check backend/
+
+      - name: Run backend pytest suite
+        run: pytest backend/ -v
+
+  android-tests:
+    name: Android Unit Tests & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Run Android debug unit tests
+        run: ./gradlew :app:testDebugUnitTest --no-configuration-cache --console=plain
+
+      - name: Run Android debug lint
+        run: ./gradlew :app:lintDebug --no-configuration-cache --console=plain

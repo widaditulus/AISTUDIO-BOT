@@ -224,14 +224,23 @@ fun QuantPulseApp(
     }
   }
 
+  val hasActiveLiveOrders = uiState.botState.openPositions.any { it.isLiveOrder }
+  val hasActivePendingOrders = uiState.botState.pendingOrders.any { it.isActive }
   LaunchedEffect(
     uiState.isRuntimeHydrated,
     uiState.botState.isRunning,
     uiState.botState.executionMode,
     uiState.executionConfig.isVpsCloud,
+    hasActiveLiveOrders,
+    hasActivePendingOrders,
   ) {
     if (uiState.isRuntimeHydrated) {
-      if (uiState.executionConfig.isVpsCloud || !uiState.botState.isRunning) {
+      val shouldStopForVps = uiState.executionConfig.isVpsCloud &&
+        com.example.data.local.ExecutionEngineMode.shouldStopForegroundServiceForVps(
+          hasActiveLiveSpotPositions = hasActiveLiveOrders,
+          hasActivePendingOrders = hasActivePendingOrders,
+        )
+      if (shouldStopForVps || (!uiState.executionConfig.isVpsCloud && !uiState.botState.isRunning && !hasActiveLiveOrders && !hasActivePendingOrders)) {
         BotTradingForegroundService.stop(app)
       } else {
         BotTradingForegroundService.startOrSync(app)
@@ -428,6 +437,7 @@ fun QuantPulseApp(
                 onClosePositionNow = viewModel::closePositionNow,
                 onRefreshLiveHoldings = { viewModel.refreshLiveSpotHoldings(showFeedback = true) },
                 onReconcilePendingOrders = { viewModel.reconcilePendingOrdersNow() },
+                onManualResolvePendingOrder = viewModel::manuallyResolvePendingOrder,
                 onAdoptExternalTrade = viewModel::adoptExternalTrade,
                 onIgnoreExternalTrade = viewModel::ignoreExternalTrade,
                 onOpenPolicyMonitor = viewModel::openPolicyMonitor,
@@ -624,7 +634,8 @@ fun QuantPulseApp(
       onUiDensityModeChange = { uiDensityMode = it },
       preferredAllocationPct = preferredAllocationPct,
       onPreferredAllocationPctChange = { preferredAllocationPct = it },
-      hasActiveLiveSpotPositions = uiState.botState.openPositions.any { it.isLiveOrder },
+      hasActiveLiveSpotPositions = hasActiveLiveOrders,
+      hasActivePendingOrders = hasActivePendingOrders,
       vpsLastSyncedMillis = uiState.vpsLastSyncedMillis,
       vpsConnectionError = uiState.vpsConnectionError,
       vpsRuntimeMode = uiState.vpsRuntimeMode,
