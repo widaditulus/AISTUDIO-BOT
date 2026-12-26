@@ -21,6 +21,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import copy
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import hmac
@@ -452,6 +453,11 @@ def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
         return max(min_val, min(max_val, v))
     except (TypeError, ValueError):
         return max(min_val, min(max_val, default))
+
+
+MIN_24H_VOLUME_IDR: float = _env_float("MIN_24H_VOLUME_IDR", 0.0, 0.0, 1e15)
+MAX_SPREAD_PCT: float = _env_float("MAX_SPREAD_PCT", 1.0, 0.01, 100.0)
+MAX_CAPITAL_SHARE_PER_PAIR_LOW_CAP: float = _env_float("MAX_CAPITAL_SHARE_PER_PAIR_LOW_CAP", 0.15, 0.01, 1.0)
 
 
 def _dicts_to_ohlcv(rows: List[Dict[str, Any]]) -> List[OhlcvCandle]:
@@ -2341,6 +2347,8 @@ class VpsBotRuntime:
         # MUST NOT be persisted to SQLite, last_market_context, or Neon snapshots.
         self._decision_reasons: List[Dict[str, Any]] = []
         self._decision_reasons_by_pair: Dict[str, Dict[str, Any]] = {}
+        self._last_shadow_log_state: Dict[str, Tuple[str, float]] = {}
+        self._tick_ob_cache: Dict[Tuple[str, str], Tuple[int, Any]] = {}
         self._restore_from_store()
 
     def _log_decision_reason(
@@ -2375,6 +2383,59 @@ class VpsBotRuntime:
             f"BOT_DECISION [{entry['exchange']} {entry['pair']}] {entry['code']}: {safe_reason}"
         )
         _ensure_decision_logger().info("%s", safe_line)
+
+    def _log_shadow_entry(
+        self,
+        pair: str,
+        price: float,
+        rvol: float,
+        taker_buy_pct: Any,
+        bid_ask_ratio: float,
+        spread_pct: float,
+        decision: str,
+        reason: str,
+        *,
+        now_ms: Optional[int] = None,
+    ) -> None:
+        now_epoch = (now_ms / 1000.0) if now_ms is not None else time.time()
+        decision_key = f"{decision}:{reason}"
+        pair_u = str(pair or "").strip().upper()
+
+        with self._lock:
+            last = self._last_shadow_log_state.get(pair_u)
+            should_log = False
+            if last is None:
+                should_log = True
+            else:
+                last_key, last_time = last
+                if last_key != decision_key or (now_epoch - last_time) >= 60.0:
+                    should_log = True
+            if should_log:
+                self._last_shadow_log_state[pair_u] = (decision_key, now_epoch)
+
+        if not should_log:
+            return
+
+        dt_wib = datetime.fromtimestamp(now_epoch, tz=timezone(timedelta(hours=7)))
+        ts_wib = dt_wib.strftime("%Y-%m-%dT%H:%M:%S+07:00")
+
+        if isinstance(taker_buy_pct, (int, float)) and math.isfinite(taker_buy_pct):
+            taker_str = f"{taker_buy_pct:.2f}%"
+        else:
+            taker_str = str(taker_buy_pct or "NA")
+
+        safe_reason = redact_secrets(str(reason or "").replace("\n", " ").replace("|", "/"))
+        price_val = float(price or 0.0)
+        px_str = f"{price_val:.4f}" if 0 < price_val < 100 else f"{price_val:.2f}"
+
+        line = (
+            f"SHADOW_ENTRY | ts={ts_wib} | pair={pair_u} | price={px_str} | "
+            f"rvol={float(rvol):.2f} | taker_buy_pct={taker_str} | "
+            f"bid_ask_ratio={float(bid_ask_ratio):.2f} | spread_pct={float(spread_pct):.2f}% | "
+            f"decision={decision} | reason={safe_reason}"
+        )
+        _ensure_decision_logger().info("%s", line)
+        print(line, flush=True)
 
     def _restore_from_store(self) -> None:
         """[FIX: AUDIT-4] Restores full persisted runtime state atomically on boot/recovery."""
@@ -3835,18 +3896,33 @@ class VpsBotRuntime:
                 rvol_bonus = 15
 
         ob_bonus = 0
+        ob_imb = 1.0
+        spread_pct = 0.0
         try:
             adapter = self._adapters.get(exchange.upper())
             if adapter is not None:
-                ob = adapter.fetch_orderbook(pair, depth=20)
+                key = (exchange.upper(), pair.upper())
+                now_ts = int(time.time() * 1000)
+                cached_ob = self._tick_ob_cache.get(key)
+                if cached_ob is not None and (now_ts - cached_ob[0]) < 10_000:
+                    ob = cached_ob[1]
+                else:
+                    ob = adapter.fetch_orderbook(pair, depth=20)
+                    self._tick_ob_cache[key] = (now_ts, ob)
                 sum_bids = sum(q for p, q in (ob.bids or []))
                 sum_asks = sum(q for p, q in (ob.asks or []))
                 ob_imb = (sum_bids / sum_asks) if sum_asks > 0 else 1.0
                 if ob_imb > 1.3:
                     ob_bonus = 10
+                best_bid = float(ob.bids[0][0]) if ob.bids else 0.0
+                best_ask = float(ob.asks[0][0]) if ob.asks else 0.0
+                if best_ask > 0 and best_bid > 0:
+                    spread_pct = ((best_ask - best_bid) / best_ask) * 100.0
         except Exception as exc:
             self._log_decision_reason(exchange, pair, "ORDERBOOK_FETCH_FAIL", str(exc), now_ms=int(time.time()*1000))
             ob_bonus = 0
+            ob_imb = 1.0
+            spread_pct = 0.0
 
         smart_money_score_bonus = rvol_bonus + ob_bonus
 
@@ -3858,6 +3934,11 @@ class VpsBotRuntime:
                     rsi_val_check = calculate_rsi_14(closes_check, 14)
             if rvol >= 1.5 and rsi_val_check <= 40.0:
                 entry_ready = True
+
+        vol_24h_idr = float(sig.get("vol_24h") or market_ctx.get("vol_24h") or 0.0)
+        if vol_24h_idr <= 0.0 and isinstance(candles_raw, list) and len(candles_raw) > 0:
+            window = candles_raw[-96:] if len(candles_raw) >= 96 else candles_raw
+            vol_24h_idr = sum(float(c.get("volume") or 0.0) * float(c.get("close") or 0.0) for c in window)
 
         spot_rev_conf = sig.get("spot_reversal_confirmation") or market_ctx.get("spot_reversal_confirmation")
         return {
@@ -3876,6 +3957,10 @@ class VpsBotRuntime:
             "signal_bucket": sig.get("signal_bucket") or market_ctx.get("signal_bucket"),
             "smart_money_score_bonus": smart_money_score_bonus,
             "rvol": rvol,
+            "bid_ask_ratio": ob_imb,
+            "spread_pct": spread_pct,
+            "taker_buy_pct": "NA",
+            "vol_24h_idr": vol_24h_idr,
         }
 
     def _refresh_pair_candles_outside_lock(
@@ -4569,19 +4654,35 @@ class VpsBotRuntime:
             with self._lock:
                 if not self.bot_running:
                     return pg_write_failed
+
+                entry_px = 0.0
+                q_tuple = quotes.get((target_ex, pair))
+                if q_tuple is not None:
+                    entry_px = q_tuple[2] if q_tuple[2] > 0 else q_tuple[0]
+                elif f"{target_ex}|{pair}" in (market_ctx.get("pair_prices") or {}):
+                    entry_px = float((market_ctx.get("pair_prices") or {}).get(f"{target_ex}|{pair}") or 0.0)
+                elif pair == active_pairs[0]:
+                    entry_px = float(market_ctx.get("price") or 0.0)
+
+                rvol = 0.0
+                bid_ask_ratio = 1.0
+                spread_pct = 0.0
+                taker_buy_pct = "NA"
+                sig_ctx = None
+
                 if self._has_pending_order(target_ex, pair, "BUY"):
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_PENDING_BUY", "Pending BUY order masih aktif", now_ms=ts_ms)
+                    reason = "Pending BUY order masih aktif"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_PENDING_BUY", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
+
                 open_on_ex = [c for c in self.cycles.values() if not c.closed and c.exchange.upper() == target_ex]
                 if len(open_on_ex) >= int(cfg.get("max_open_positions", 2)):
-                    self._log_decision_reason(
-                        target_ex,
-                        pair,
-                        "ENTRY_SKIP_MAX_OPEN_POSITIONS",
-                        f"{len(open_on_ex)}/{int(cfg.get('max_open_positions', 2))} posisi terbuka",
-                        now_ms=ts_ms,
-                    )
+                    reason = f"{len(open_on_ex)}/{int(cfg.get('max_open_positions', 2))} posisi terbuka"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_MAX_OPEN_POSITIONS", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
+
                 exp_gate = _EXPOSURE_GOVERNOR.evaluate_entry_exposure(
                     exchange=target_ex,
                     pair=pair,
@@ -4591,6 +4692,7 @@ class VpsBotRuntime:
                 )
                 if not exp_gate.allowed:
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_EXPOSURE_GOVERNOR", exp_gate.reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", exp_gate.reason, now_ms=ts_ms)
                     continue
 
                 quote_ccy = "IDR" if pair.endswith("/IDR") else "USDT"
@@ -4598,29 +4700,48 @@ class VpsBotRuntime:
                 if breached:
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_DAILY_LOSS_BREAKER", breach_msg, now_ms=ts_ms)
                     self._record_log(target_ex, pair, "DAILY_LOSS_BREAKER", breach_msg, 0.0, "WARNING")
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", breach_msg, now_ms=ts_ms)
                     continue
 
-                q_tuple = quotes.get((target_ex, pair))
                 if q_tuple is None and vps_mode == "live_full":
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_NO_FRESH_TICKER", "Tidak ada ticker segar dari bursa", now_ms=ts_ms)
+                    reason = "Tidak ada ticker segar dari bursa"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_NO_FRESH_TICKER", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
-                pair_key = f"{target_ex}|{pair}"
-                ctx_pair_price = float((market_ctx.get("pair_prices") or {}).get(pair_key) or 0.0)
-                if q_tuple is not None:
-                    entry_px = q_tuple[2] if q_tuple[2] > 0 else q_tuple[0]
-                elif ctx_pair_price > 0:
-                    entry_px = ctx_pair_price
-                else:
-                    entry_px = float(market_ctx.get("price") or 0.0) if pair == active_pairs[0] else 0.0
+
                 if entry_px <= 0.0:
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_MISSING_PRICE", "Harga entry <= 0", now_ms=ts_ms)
+                    reason = "Harga entry <= 0"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_MISSING_PRICE", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
 
                 sig_ctx = self._extract_signal_context_for_pair(target_ex, pair, market_ctx, struct_4h_snap, entry_px)
+                rvol = float(sig_ctx.get("rvol", 0.0))
+                bid_ask_ratio = float(sig_ctx.get("bid_ask_ratio", 1.0))
+                spread_pct = float(sig_ctx.get("spread_pct", 0.0))
+                taker_buy_pct = sig_ctx.get("taker_buy_pct", "NA")
+                vol_24h_idr = float(sig_ctx.get("vol_24h_idr", 0.0))
+
+                # Liquidity & Spread Guards
+                min_24h_vol = _env_float("MIN_24H_VOLUME_IDR", MIN_24H_VOLUME_IDR, 0.0, 1e15)
+                max_spread_pct = _env_float("MAX_SPREAD_PCT", MAX_SPREAD_PCT, 0.01, 100.0)
+                if min_24h_vol > 0.0 and vol_24h_idr < min_24h_vol:
+                    reason = f"Volume 24j {vol_24h_idr:.0f} < min {min_24h_vol:.0f}"
+                    self._log_decision_reason(target_ex, pair, "LIQUIDITY_GUARD", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
+                    continue
+
+                if spread_pct > max_spread_pct:
+                    reason = f"Spread {spread_pct:.2f}% > max {max_spread_pct:.2f}%"
+                    self._log_decision_reason(target_ex, pair, "SPREAD_GUARD", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
+                    continue
+
                 if not sig_ctx["entry_signal_ready"]:
                     sig_code = "ENTRY_SKIP_STALE_CANDLES" if sig_ctx.get("candles_stale") else "ENTRY_SKIP_SIGNAL_NOT_READY"
                     sig_detail = sig_ctx.get("decision_detail") or "Sinyal entry belum siap / stale candles"
                     self._log_decision_reason(target_ex, pair, sig_code, sig_detail, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", sig_detail, now_ms=ts_ms)
                     continue
 
                 regime_ok, _regime_reason = evaluate_market_regime_entry_gate(
@@ -4633,6 +4754,7 @@ class VpsBotRuntime:
                 if not regime_ok:
                     reg_code = "ENTRY_SKIP_ATR_EXTENSION" if "atr" in str(_regime_reason).lower() else "ENTRY_SKIP_REGIME_GATE"
                     self._log_decision_reason(target_ex, pair, reg_code, _regime_reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", _regime_reason, now_ms=ts_ms)
                     continue
 
                 wallet_key = "idr_available" if quote_ccy == "IDR" else "usdt_available"
@@ -4642,19 +4764,33 @@ class VpsBotRuntime:
                 configured_cap = float(cfg.get("order_capital") or 0.0)
                 total_pair_cap = min(configured_cap, max_usable) if configured_cap > 0 else avail_quote
                 if total_pair_cap <= 0.0:
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_ZERO_CAPITAL", "total_pair_cap <= 0", now_ms=ts_ms)
+                    reason = "total_pair_cap <= 0"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_ZERO_CAPITAL", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
 
                 prec = _PROFIT_GUARD.precision_spec_for(target_ex, pair)
                 t1_cap_d = _d(total_pair_cap) * Decimal("0.20")
+
+                base_coin = pair.split("/")[0].upper()
+                if base_coin not in ("BTC", "ETH", "SOL"):
+                    max_cap_share_low_cap = _env_float("MAX_CAPITAL_SHARE_PER_PAIR_LOW_CAP", MAX_CAPITAL_SHARE_PER_PAIR_LOW_CAP, 0.01, 1.0)
+                    total_paper_capital = float(self.wallets.get(wallet_key, 0.0))
+                    max_t1_low_cap = _d(total_paper_capital) * _d(max_cap_share_low_cap)
+                    if t1_cap_d > max_t1_low_cap:
+                        t1_cap_d = max_t1_low_cap
+                        total_pair_cap = float(t1_cap_d / Decimal("0.20"))
+
                 if t1_cap_d < prec.min_notional or _d(avail_quote) < t1_cap_d:
+                    reason = f"t1_cap={float(t1_cap_d):.4f}, min_notional={float(prec.min_notional):.4f}, avail={avail_quote:.4f}"
                     self._log_decision_reason(
                         target_ex,
                         pair,
                         "ENTRY_SKIP_BELOW_MIN_NOTIONAL",
-                        f"t1_cap={float(t1_cap_d):.4f}, min_notional={float(prec.min_notional):.4f}, avail={avail_quote:.4f}",
+                        reason,
                         now_ms=ts_ms,
                     )
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
 
                 bucket = sig_ctx["signal_bucket"] if sig_ctx["signal_bucket"] is not None else (ts_ms // 60_000)
@@ -4662,7 +4798,9 @@ class VpsBotRuntime:
                 cycle_id = f"vps-{target_ex.lower()}-{clean_pair}-{bucket}"
                 t1_cid = f"{cycle_id}:T1"
                 if self._store.has_idempotency_key(t1_cid) or cycle_id in self.cycles:
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_IDEMPOTENT", f"Idempotency key {t1_cid} sudah ada", now_ms=ts_ms)
+                    reason = f"Idempotency key {t1_cid} sudah ada"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_IDEMPOTENT", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
 
             if vps_mode == "paper_full":
@@ -4682,26 +4820,33 @@ class VpsBotRuntime:
                     allow_bearish_spot_reversal_entry=sig_ctx["allow_bearish_spot_reversal_entry"],
                     spot_reversal_confirmation=sig_ctx["spot_reversal_confirmation"],
                 )
+                self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "BUY", "Auto VPS Paper Entry Tranche 1", now_ms=ts_ms)
             elif vps_mode == "live_full":
                 adapter = self._adapters.get(target_ex)
                 if adapter is None:
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_NO_ADAPTER", f"Adapter {target_ex} tidak tersedia", now_ms=ts_ms)
+                    reason = f"Adapter {target_ex} tidak tersedia"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_NO_ADAPTER", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
                 qty_d = prec.quantize_qty_down(t1_cap_d / _d(entry_px))
                 qty_f = float(qty_d)
                 order_notional = qty_f * entry_px
                 min_notional_f = float(prec.min_notional)
                 if order_notional < min_notional_f:
+                    reason = f"notional={order_notional}, min_notional={min_notional_f}, pair={pair}"
                     self._log_decision_reason(
                         target_ex,
                         pair,
                         "MIN_NOTIONAL_GUARD",
-                        f"notional={order_notional}, min_notional={min_notional_f}, pair={pair}",
+                        reason,
                         now_ms=ts_ms,
                     )
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
                 if qty_f <= 0.0:
-                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_QTY_ZERO", f"qty <= 0 setelah step_size {prec.step_size}", now_ms=ts_ms)
+                    reason = f"qty <= 0 setelah step_size {prec.step_size}"
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_QTY_ZERO", reason, now_ms=ts_ms)
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "SKIP", reason, now_ms=ts_ms)
                     continue
                 t1_submitting = {
                     "client_order_id": t1_cid,
@@ -4757,6 +4902,7 @@ class VpsBotRuntime:
                         actual_fee_base=res.fee_base if res.fee_base > 0 else None,
                         actual_fee_quote=res.fee_quote if res.fee_quote > 0 else None,
                     )
+                    self._log_shadow_entry(pair, entry_px, rvol, taker_buy_pct, bid_ask_ratio, spread_pct, "BUY", "Auto VPS Live Entry Tranche 1", now_ms=ts_ms)
                 elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                     self._record_pending_order_atomic(
                         dict(
