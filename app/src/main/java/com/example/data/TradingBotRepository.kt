@@ -9,6 +9,7 @@ import com.example.data.network.VpsBotConfigDto
 import com.example.data.network.VpsBotStartRequest
 import com.example.data.network.VpsBotStopRequest
 import com.example.data.network.VpsExchangeStatusDto
+import com.example.data.network.VpsPaperBalanceRequest
 import com.example.data.network.VpsResetSimulationRequest
 import com.example.data.network.VpsStateDto
 import com.example.data.network.VpsWalletsDto
@@ -106,6 +107,13 @@ interface TradingBotRepository {
     updatedBotState: BotState,
     config: ExecutionEngineConfig,
   ): Result<BotState>
+
+  suspend fun updatePaperBalance(
+    currentState: BotState,
+    usdtBalance: Double,
+    idrBalance: Double,
+    config: ExecutionEngineConfig,
+  ): Result<BotState>
 }
 
 class LocalBotRepository(
@@ -183,6 +191,22 @@ class LocalBotRepository(
   ): Result<BotState> {
     quantPulseRepository.saveBotState(updatedBotState)
     return Result.success(updatedBotState)
+  }
+
+  override suspend fun updatePaperBalance(
+    currentState: BotState,
+    usdtBalance: Double,
+    idrBalance: Double,
+    config: ExecutionEngineConfig,
+  ): Result<BotState> {
+    val updated = quantPulseRepository.paperBotEngine.updateVirtualWalletBalances(
+      currentState = currentState,
+      usdtBalance = usdtBalance,
+      idrBalance = idrBalance,
+      resetAllSimulation = false,
+    )
+    quantPulseRepository.saveBotState(updated, markWalletConfigured = true)
+    return Result.success(updated)
   }
 }
 
@@ -578,6 +602,54 @@ class VpsBotRepository(
       val remoteState = resp.body()?.state?.let { mapDtoToBotState(it, updatedBotState) } ?: updatedBotState
       quantPulseRepository.saveBotState(remoteState)
       Result.success(remoteState)
+    } catch (err: CancellationException) {
+      throw err
+    } catch (err: Exception) {
+      Result.failure(IOException(formatExceptionMessage(err), err))
+    }
+  }
+
+  override suspend fun updatePaperBalance(
+    currentState: BotState,
+    usdtBalance: Double,
+    idrBalance: Double,
+    config: ExecutionEngineConfig,
+  ): Result<BotState> {
+    if (currentState.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY) {
+      return Result.failure(IllegalStateException("Perubahan saldo virtual paper tidak diizinkan pada mode Live Spot."))
+    }
+    if (!usdtBalance.isFinite() || usdtBalance < 0.0 || !idrBalance.isFinite() || idrBalance < 0.0) {
+      return Result.failure(IllegalArgumentException("Nominal saldo virtual tidak valid (harus angka >= 0)."))
+    }
+    val normalizedUrl = config.normalizedBaseUrlOrNull()
+      ?: return Result.failure(IllegalStateException("URL Server VPS belum dikonfigurasi."))
+    return try {
+      val api = retrofitClient.getService(normalizedUrl, config.vpsApiToken)
+      val resp = withVpsBackoff {
+        api.updatePaperBalance(VpsPaperBalanceRequest(usdt = usdtBalance, idr = idrBalance))
+      }
+      if (!resp.isSuccessful) {
+        val detail = extractServerDetail(resp.errorBody()?.string())
+        return Result.failure(IOException(formatHttpFailureMessage(resp.code(), resp.message(), detail)))
+      }
+      val body = resp.body()
+      if (body == null || body.ok == false) {
+        return Result.failure(IOException(body?.message ?: "Server VPS gagal memperbarui saldo paper."))
+      }
+      val nextState = when {
+        body.state != null -> mapDtoToBotState(body.state, currentState)
+        body.wallets != null -> currentState.copy(
+          wallets = VirtualWallets(
+            usdtAvailable = body.wallets.usdtAvailable?.takeIf { it.isFinite() && it >= 0.0 } ?: usdtBalance,
+            idrAvailable = body.wallets.idrAvailable?.takeIf { it.isFinite() && it >= 0.0 } ?: idrBalance,
+            usdtInitialCapital = body.wallets.usdtInitialCapital?.takeIf { it.isFinite() && it >= 0.0 } ?: usdtBalance,
+            idrInitialCapital = body.wallets.idrInitialCapital?.takeIf { it.isFinite() && it >= 0.0 } ?: idrBalance,
+          ),
+        )
+        else -> return Result.failure(IOException("Server VPS mengembalikan respons saldo paper kosong."))
+      }
+      quantPulseRepository.saveBotState(nextState, markWalletConfigured = true)
+      Result.success(nextState)
     } catch (err: CancellationException) {
       throw err
     } catch (err: Exception) {

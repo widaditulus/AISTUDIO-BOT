@@ -1414,6 +1414,9 @@ fun VirtualWalletModalDialog(
   onSaveWallets: (usdtText: String, idrText: String, resetAllSimulation: Boolean) -> Unit,
   onDismiss: () -> Unit,
   allowReset: Boolean = true,
+  isSaving: Boolean = false,
+  errorMessage: String? = null,
+  onClearError: () -> Unit = {},
 ) {
   var usdtText by remember(wallets) {
     mutableStateOf(
@@ -1425,7 +1428,7 @@ fun VirtualWalletModalDialog(
   }
 
   AlertDialog(
-    onDismissRequest = onDismiss,
+    onDismissRequest = { if (!isSaving) onDismiss() },
     containerColor = CardSurface,
     titleContentColor = TextPrimary,
     textContentColor = TextSecondary,
@@ -1449,18 +1452,35 @@ fun VirtualWalletModalDialog(
         RiskTextField(
           label = "Saldo Virtual USDT",
           value = usdtText,
-          onValueChange = { usdtText = it },
+          onValueChange = {
+            usdtText = it
+            if (errorMessage != null) onClearError()
+          },
+          enabled = !isSaving,
           modifier = Modifier.fillMaxWidth().testTag("wallet_usdt_input"),
         )
         RiskTextField(
           label = "Saldo Virtual IDR (Rp)",
           value = idrText,
-          onValueChange = { idrText = it },
+          onValueChange = {
+            idrText = it
+            if (errorMessage != null) onClearError()
+          },
+          enabled = !isSaving,
           modifier = Modifier.fillMaxWidth().testTag("wallet_idr_input"),
         )
+        if (!errorMessage.isNullOrBlank()) {
+          Text(
+            text = errorMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = BearishRose,
+            modifier = Modifier.testTag("wallet_modal_error_text"),
+          )
+        }
         if (allowReset) {
           OutlinedButton(
             onClick = { onSaveWallets("0", "0", true) },
+            enabled = !isSaving,
             border = androidx.compose.foundation.BorderStroke(1.dp, BearishRose.copy(alpha = 0.6f)),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = BearishRose),
             modifier = Modifier
@@ -1478,14 +1498,23 @@ fun VirtualWalletModalDialog(
     confirmButton = {
       Button(
         onClick = { onSaveWallets(usdtText, idrText, false) },
+        enabled = !isSaving,
         colors = ButtonDefaults.buttonColors(containerColor = BullishEmerald, contentColor = ObsidianBg),
-        modifier = Modifier.testTag("save_wallet_button"),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("save_wallet_button"),
       ) {
+        if (isSaving) {
+          CircularProgressIndicator(
+            color = ObsidianBg,
+            strokeWidth = 2.dp,
+            modifier = Modifier.size(16.dp),
+          )
+          Spacer(modifier = Modifier.width(8.dp))
+        }
         Text("Simpan Saldo", fontWeight = FontWeight.Bold)
       }
     },
     dismissButton = {
-      TextButton(onClick = onDismiss) {
+      TextButton(onClick = onDismiss, enabled = !isSaving) {
         Text("Batal", color = TextMuted)
       }
     },

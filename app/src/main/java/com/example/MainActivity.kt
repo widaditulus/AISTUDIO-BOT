@@ -562,6 +562,9 @@ fun QuantPulseApp(
       onSaveWallets = viewModel::saveWalletBalances,
       onDismiss = viewModel::closeWalletModal,
       allowReset = uiState.botState.executionMode != BotExecutionMode.LIVE_SPOT_TRADE_ONLY,
+      isSaving = uiState.isSavingWalletBalances,
+      errorMessage = uiState.walletModalError,
+      onClearError = viewModel::clearWalletModalError,
     )
   }
 

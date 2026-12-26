@@ -1171,12 +1171,18 @@ fun VirtualWalletModalDialog(
   onSaveWallets: (usdtText: String, idrText: String, resetAllSimulation: Boolean) -> Unit,
   onDismiss: () -> Unit,
   allowReset: Boolean = true,
+  isSaving: Boolean = false,
+  errorMessage: String? = null,
+  onClearError: () -> Unit = {},
 ) {
   com.example.ui.screens.bot.VirtualWalletModalDialog(
     wallets = wallets,
     onSaveWallets = onSaveWallets,
     onDismiss = onDismiss,
     allowReset = allowReset,
+    isSaving = isSaving,
+    errorMessage = errorMessage,
+    onClearError = onClearError,
   )
 }
 

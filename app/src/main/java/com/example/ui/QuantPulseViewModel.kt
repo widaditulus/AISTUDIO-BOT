@@ -204,6 +204,8 @@ data class QuantPulseUiState(
   val feeEditorExchange: Exchange? = null,
   val isSettingsOpen: Boolean = false,
   val isWalletModalOpen: Boolean = false,
+  val isSavingWalletBalances: Boolean = false,
+  val walletModalError: String? = null,
   val pendingBotToggleTarget: Boolean? = null,
   val calculatorExchange: Exchange = Exchange.INDODAX,
   val calculatorPair: String = "BTC/IDR",
@@ -1836,11 +1838,16 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun openWalletModal() {
-    _uiState.update { it.copy(isWalletModalOpen = true) }
+    _uiState.update { it.copy(isWalletModalOpen = true, walletModalError = null) }
   }
 
   fun closeWalletModal() {
-    _uiState.update { it.copy(isWalletModalOpen = false) }
+    if (_uiState.value.isSavingWalletBalances) return
+    _uiState.update { it.copy(isWalletModalOpen = false, walletModalError = null) }
+  }
+
+  fun clearWalletModalError() {
+    _uiState.update { it.copy(walletModalError = null) }
   }
 
   fun testAlertSound(profile: AlertSoundProfile) {
@@ -2507,16 +2514,65 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     idrText: String,
     resetAllSimulation: Boolean,
   ) {
+    val currentStateSnapshot = _uiState.value
+    val currentBot = currentStateSnapshot.botState
+    val execConfig = currentStateSnapshot.executionConfig
+    val isVpsPaperMode = execConfig.isVpsCloud && currentBot.executionMode == BotExecutionMode.PAPER_SIMULATION
+    if (isVpsPaperMode && currentStateSnapshot.isSavingWalletBalances) return
     if (resetAllSimulation &&
-      _uiState.value.botState.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY
+      currentBot.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY
     ) {
       _uiState.update { it.copy(snackbarMessage = "Reset simulasi tidak tersedia pada mode Live Spot.") }
       return
     }
-    val usdtVal = usdtText.replace(",", ".").toDoubleOrNull()
-    val idrVal = idrText.replace(".", "").replace(",", ".").toDoubleOrNull()
+    val usdtVal = if (resetAllSimulation) 0.0 else usdtText.replace(",", ".").toDoubleOrNull()
+    val idrVal = if (resetAllSimulation) 0.0 else idrText.replace(".", "").replace(",", ".").toDoubleOrNull()
     if (usdtVal == null || idrVal == null || usdtVal < 0.0 || idrVal < 0.0 || !usdtVal.isFinite() || !idrVal.isFinite()) {
-      _uiState.update { it.copy(snackbarMessage = "Nominal saldo virtual tidak valid") }
+      _uiState.update {
+        it.copy(
+          walletModalError = if (isVpsPaperMode) "Nominal saldo virtual tidak valid (angka >= 0)." else it.walletModalError,
+          snackbarMessage = "Nominal saldo virtual tidak valid",
+        )
+      }
+      return
+    }
+    if (isVpsPaperMode) {
+      _uiState.update { it.copy(isSavingWalletBalances = true, walletModalError = null) }
+      viewModelScope.launch {
+        val result = activeTradingRepository(execConfig).updatePaperBalance(
+          currentState = currentBot,
+          usdtBalance = usdtVal,
+          idrBalance = idrVal,
+          config = execConfig,
+        )
+        result.onSuccess { updatedBot ->
+          botMutationMutex.withLock {
+            _uiState.update {
+              it.copy(
+                botState = updatedBot,
+                isWalletModalOpen = false,
+                isSavingWalletBalances = false,
+                walletModalError = null,
+                vpsConnectionError = null,
+                snackbarMessage = if (resetAllSimulation) {
+                  "Saldo virtual VPS di-reset ke 0"
+                } else {
+                  "Saldo virtual VPS disimpan"
+                },
+              )
+            }
+          }
+        }.onFailure { err ->
+          val msg = err.message?.takeIf { it.isNotBlank() } ?: "Gagal menyimpan saldo virtual ke VPS."
+          _uiState.update {
+            it.copy(
+              isSavingWalletBalances = false,
+              walletModalError = msg,
+              snackbarMessage = msg,
+            )
+          }
+        }
+      }
       return
     }
     viewModelScope.launch {
@@ -2532,6 +2588,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           it.copy(
             botState = updatedBot,
             isWalletModalOpen = false,
+            walletModalError = null,
             snackbarMessage = if (resetAllSimulation) "Simulasi & saldo virtual di-reset ke 0" else "Saldo virtual disimpan",
           )
         }

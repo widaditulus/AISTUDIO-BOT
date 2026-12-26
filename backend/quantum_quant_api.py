@@ -3685,6 +3685,40 @@ class VpsBotRuntime:
             self._persist_meta_all()
         self._sync_pg_if_changed()
 
+    def update_paper_balance_atomic(self, payload: Dict[str, Any]) -> Dict[str, float]:
+        """Updates PAPER virtual wallets atomically in SQLite & Neon bot_state_store; never touches LIVE state."""
+        if not isinstance(payload, dict):
+            raise ValueError("Payload harus berupa objek JSON dengan field 'usdt' dan 'idr'.")
+        if "usdt" not in payload or "idr" not in payload:
+            raise ValueError("Field 'usdt' dan 'idr' wajib diisi.")
+        raw_usdt = payload.get("usdt")
+        raw_idr = payload.get("idr")
+        if (
+            raw_usdt is None
+            or raw_idr is None
+            or isinstance(raw_usdt, (dict, list))
+            or isinstance(raw_idr, (dict, list))
+            or (isinstance(raw_usdt, str) and not raw_usdt.strip())
+            or (isinstance(raw_idr, str) and not raw_idr.strip())
+        ):
+            raise ValueError("Field 'usdt' dan 'idr' harus berupa angka valid (>= 0).")
+        usdt_val = float(_parse_finite_non_negative_decimal(raw_usdt, "usdt"))
+        idr_val = float(_parse_finite_non_negative_decimal(raw_idr, "idr"))
+        if not math.isfinite(usdt_val) or not math.isfinite(idr_val):
+            raise ValueError("Nilai 'usdt' dan 'idr' harus finite.")
+
+        with self._lock:
+            if self.execution_mode == "live_spot":
+                raise LiveSpotResetForbidden("Perubahan saldo virtual paper tidak diizinkan pada mode live_spot.")
+            self.wallets["usdt_available"] = usdt_val
+            self.wallets["idr_available"] = idr_val
+            self.wallets["usdt_initial_capital"] = usdt_val
+            self.wallets["idr_initial_capital"] = idr_val
+            self._persist_meta_all()
+            wallets_out = dict(self.wallets)
+        self._sync_pg_if_changed()
+        return wallets_out
+
     def snapshot_state(
         self,
         exchange: Optional[str] = None,
@@ -4292,6 +4326,30 @@ if HAS_FASTAPI:
             raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
         return {"ok": True, "status": "UPDATED", "bot_running": _VPS_RUNTIME.bot_running, "state": state}
+
+    @app.post("/api/paper/balance")
+    async def update_paper_balance(
+        request: Request,
+        payload: Dict[str, Any],
+        x_api_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_api_token(x_api_token, request)
+        try:
+            await asyncio.to_thread(_VPS_RUNTIME.update_paper_balance_atomic, payload)
+        except LiveSpotResetForbidden as exc:
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
+        state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
+        return _sanitize_json_tree(
+            {
+                "ok": True,
+                "status": "UPDATED",
+                "bot_running": state["bot_running"],
+                "wallets": state["wallets"],
+                "state": state,
+            }
+        )
 
     @app.post("/api/bot/pending/resolve-manual")
     async def resolve_pending_manual_endpoint(

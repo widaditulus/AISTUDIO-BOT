@@ -256,12 +256,18 @@ data class VpsResetSimulationRequest(
   @Json(name = "restore_idr") val restoreIdr: Double? = null,
 )
 
+data class VpsPaperBalanceRequest(
+  val usdt: Double,
+  val idr: Double,
+)
+
 data class VpsCommandResponseDto(
   val ok: Boolean? = null,
   val status: String? = null,
   @Json(name = "bot_running") val botRunning: Boolean? = null,
   @Json(name = "is_running") val isRunning: Boolean? = null,
   val message: String? = null,
+  val wallets: VpsWalletsDto? = null,
   val state: VpsStateDto? = null,
 )
 
@@ -293,6 +299,11 @@ interface VpsBotApiService {
 
   @POST("api/bot/config")
   suspend fun updateConfig(@Body request: VpsBotConfigDto): Response<VpsCommandResponseDto>
+
+  @POST("api/paper/balance")
+  suspend fun updatePaperBalance(
+    @Body request: VpsPaperBalanceRequest,
+  ): Response<VpsCommandResponseDto>
 }
 
 class RetrofitClient(
