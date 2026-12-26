@@ -291,13 +291,19 @@ def evaluate_spot_reversal_confirmation(
     net_profit_pct: Any,
     risk_reward_ratio: Any,
     is_counter_trend: bool = False,
+    min_net_entry_pct: Any = MIN_NET_ENTRY_PCT,
+    min_rr: Any = MIN_SPOT_RR,
+    min_score: int = 3,
 ) -> Dict[str, Any]:
-    """Spot reversal score 0..4 with K1 mandatory and a 1.10% net floor."""
+    """Spot reversal score 0..4 with K1 mandatory and >= 1.10% net floor."""
     net = _d(net_profit_pct)
     rr = _d(risk_reward_ratio)
+    eff_min_net = max(MIN_NET_ENTRY_PCT, _d(min_net_entry_pct, str(MIN_NET_ENTRY_PCT)))
+    eff_min_rr = max(MIN_SPOT_RR, _d(min_rr, str(MIN_SPOT_RR)))
+    eff_min_score = max(3, min(4, int(min_score)))
     flags = (k1_mss_body_close, k2_capitulation, k3_rsi_bullish_divergence, k4_retest_or_fvg_with_rr)
     score = sum(1 for flag in flags if flag)
-    accepted = bool(k1_mss_body_close) and score >= 3 and net >= MIN_NET_ENTRY_PCT and rr >= MIN_SPOT_RR
+    accepted = bool(k1_mss_body_close) and score >= eff_min_score and net >= eff_min_net and rr >= eff_min_rr
     return {
         "score": score,
         "accepted": accepted,
@@ -305,6 +311,7 @@ def evaluate_spot_reversal_confirmation(
         "net_profit_pct": float(net),
         "risk_reward_ratio": float(rr),
         "is_counter_trend": bool(is_counter_trend),
+        "min_net_entry_pct": float(eff_min_net),
     }
 
 
@@ -1210,6 +1217,7 @@ class ProfitGuardExecutor:
         has_15m_rsi_bullish_divergence: bool,
         is_false_breakdown_spring: bool,
         min_drawdown_pct: float = DEFAULT_DCA_TRIGGER_DROP_PCT,
+        atr_multiplier: float = 1.5,
     ) -> TrancheRecoveryDecision:
         next_idx = cycle.active_tranches
         configured_min_dd = max(0.5, min(25.0, _finite_float(min_drawdown_pct, DEFAULT_DCA_TRIGGER_DROP_PCT)))
@@ -1227,7 +1235,8 @@ class ProfitGuardExecutor:
         last_d = _d(cycle.last_entry_price)
         cur_d = _d(current_price)
         drawdown_pct = float(((last_d - cur_d) / last_d) * _HUNDRED)
-        required_dd_pct = max(1.5 * max(0.0, _finite_float(atr_4h_pct, 0.0)), configured_min_dd)
+        safe_atr_mult = max(1.0, min(2.0, _finite_float(atr_multiplier, 1.5)))
+        required_dd_pct = max(safe_atr_mult * max(0.0, _finite_float(atr_4h_pct, 0.0)), configured_min_dd)
         next_weight = TRANCHE_WEIGHTS_DEC[next_idx]
         safety_cap_d = _d(cycle.total_allocated_pair_capital) * next_weight
         safety_cap = float(safety_cap_d)

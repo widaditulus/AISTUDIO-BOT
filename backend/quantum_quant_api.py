@@ -44,6 +44,7 @@ from backend.engine.structural_4h import (
 )
 from backend.engine.profit_guard_executor import (
     CapitalExposureGovernor,
+    DEFAULT_DCA_TRIGGER_DROP_PCT,
     ProfitGuardExecutor,
     SellGateDecision,
     TrancheFill,
@@ -52,6 +53,7 @@ from backend.engine.profit_guard_executor import (
     _d,
     default_bot_config_for_exchange,
     evaluate_market_regime_entry_gate,
+    evaluate_spot_reversal_confirmation,
     validate_and_normalize_bot_config,
 )
 from backend.api.telemetry_schema import (
@@ -405,6 +407,307 @@ def classify_window_regime(closes: List[float], macro_closes: List[float]) -> Tu
     if score <= -12:
         return MarketRegime.BEARISH_CORRECTION, score
     return MarketRegime.SIDEWAYS_RANGING, score
+
+
+_VALID_STRATEGY_PROFILES = frozenset({"conservative", "balanced", "aggressive_paper"})
+MAX_EXTENSION_FROM_SWING_LOW_ATR = 1.5
+
+
+def _env_strategy_profile() -> str:
+    val = str(os.environ.get("STRATEGY_PROFILE") or "balanced").strip().lower()
+    return val if val in _VALID_STRATEGY_PROFILES else "balanced"
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    val = str(raw).strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _env_float(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return max(min_val, min(max_val, default))
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            return max(min_val, min(max_val, default))
+        return max(min_val, min(max_val, v))
+    except (TypeError, ValueError):
+        return max(min_val, min(max_val, default))
+
+
+def _env_int(name: str, default: int, min_val: int, max_val: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return max(min_val, min(max_val, default))
+    try:
+        v = int(float(raw))
+        return max(min_val, min(max_val, v))
+    except (TypeError, ValueError):
+        return max(min_val, min(max_val, default))
+
+
+def _dicts_to_ohlcv(rows: List[Dict[str, Any]]) -> List[OhlcvCandle]:
+    out: List[OhlcvCandle] = []
+    for r in rows or []:
+        try:
+            ts = int(float(r.get("timestamp_ms") or 0))
+            o = float(r.get("open") or 0.0)
+            h = float(r.get("high") or o)
+            l = float(r.get("low") or o)
+            c = float(r.get("close") or 0.0)
+            v = float(r.get("volume") or 0.0)
+            if ts > 0 and o > 0.0 and c > 0.0 and math.isfinite(o) and math.isfinite(c):
+                out.append(
+                    OhlcvCandle(
+                        timestamp_ms=ts,
+                        open=o,
+                        high=max(h, o, c),
+                        low=max(1e-12, min(l, o, c)),
+                        close=c,
+                        volume=max(0.0, v),
+                    )
+                )
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _derive_pair_signal_from_candles(
+    *,
+    exchange: str,
+    pair: str,
+    cur_price: float,
+    now_ms: int,
+    candles_15m: List[Dict[str, Any]],
+    candles_1h: List[Dict[str, Any]],
+    candles_4h: List[Dict[str, Any]],
+    candles_1d: List[Dict[str, Any]],
+    strategy_profile: str,
+    allow_bearish_reversal: bool,
+    bearish_min_net_pct: float,
+    candles_15m_fetched_at_ms: int,
+    candle_refresh_15m_sec: int,
+) -> Optional[Dict[str, Any]]:
+    if cur_price <= 0.0 or not math.isfinite(cur_price):
+        return None
+    c15 = _dicts_to_ohlcv(candles_15m)
+    if len(c15) < 15:
+        return None
+    synced_15m = synchronize_candles_with_live_price(c15, cur_price, now_ms)
+    closes_15m = [c.close for c in synced_15m]
+    lows_15m = [c.low for c in synced_15m]
+    vols_15m = [c.volume for c in synced_15m]
+
+    ema9_15m = calculate_ema_series(closes_15m, 9)[-1]
+    ema21_15m = calculate_ema_series(closes_15m, 21)[-1]
+    rsi14_15m = calculate_rsi_14(closes_15m, 14)
+    _, _, macd_hist_15m = calculate_macd(closes_15m)
+    _, _, bb_lower = calculate_bollinger_bands(closes_15m, 20, 2.0)
+    atr_15m = calculate_atr_14(synced_15m, 14)
+
+    c1d = _dicts_to_ohlcv(candles_1d)
+    c4h_raw = _dicts_to_ohlcv(candles_4h)
+    c1h = _dicts_to_ohlcv(candles_1h)
+    if len(c1d) >= 30:
+        macro_closes = [c.close for c in synchronize_candles_with_live_price(c1d, cur_price, now_ms)]
+    elif len(c4h_raw) >= 30:
+        macro_closes = [c.close for c in synchronize_candles_with_live_price(c4h_raw, cur_price, now_ms)]
+    else:
+        macro_closes = closes_15m
+
+    regime_enum, regime_score = classify_window_regime(closes_15m, macro_closes)
+    structural_4h_classification = "NEUTRAL_RANGE"
+    atr_4h_pct = 0.0
+    s_4h = 0.0
+    if len(c4h_raw) >= 15:
+        synced_4h = synchronize_candles_with_live_price(c4h_raw, cur_price, now_ms)
+        try:
+            eval_4h = _STRUCTURAL_DETECTOR.evaluate_sync(
+                exchange=exchange,
+                pair=pair,
+                candles_4h=[Candle4h(c.timestamp_ms, c.open, c.high, c.low, c.close, c.volume) for c in synced_4h],
+                live_price=cur_price,
+                now_ms=now_ms,
+            )
+            structural_4h_classification = eval_4h.classification.value
+            atr_4h_pct = float(eval_4h.atr_4h_pct or 0.0)
+            s_4h = float(eval_4h.s_4h or 0.0)
+        except Exception:  # noqa: BLE001
+            atr_4h = calculate_atr_14(synced_4h, 14)
+            atr_4h_pct = (atr_4h / cur_price) * 100.0 if cur_price > 0 else 0.0
+    elif len(c1h) >= 15:
+        atr_1h = calculate_atr_14(synchronize_candles_with_live_price(c1h, cur_price, now_ms), 14)
+        atr_4h_pct = min(8.0, max(0.5, ((atr_1h / cur_price) * 100.0) * 2.0))
+    else:
+        atr_4h_pct = min(8.0, max(0.5, ((atr_15m / cur_price) * 100.0) * 4.0))
+
+    sup_15m, res_15m = calculate_support_resistance(synced_15m, 30)
+    if len(c1h) >= 10:
+        sup_1h, res_1h = calculate_support_resistance(synchronize_candles_with_live_price(c1h, cur_price, now_ms), 24)
+    else:
+        sup_1h, res_1h = sup_15m, res_15m
+    verified_support = min([v for v in (sup_15m, sup_1h, s_4h) if v > 0.0], default=sup_15m)
+    near_support = max([v for v in (sup_15m, sup_1h) if v > 0.0], default=sup_15m)
+    support_tol = 1.020 if strategy_profile == "aggressive_paper" else 1.015
+    at_verified_support = (
+        (near_support > 0.0 and cur_price <= near_support * support_tol)
+        or (bb_lower > 0.0 and cur_price <= bb_lower * 1.008)
+    )
+
+    rsi_prev = calculate_rsi_14(closes_15m[:-5], 14) if len(closes_15m) >= 20 else rsi14_15m
+    price_lower_or_eq = (
+        min(lows_15m[-5:]) <= min(lows_15m[-20:-5]) * 1.005 if len(lows_15m) >= 20 else True
+    )
+    rsi_bull_div = (
+        (rsi14_15m > rsi_prev + 1.5)
+        and (rsi_prev <= 42.0)
+        and price_lower_or_eq
+        and (closes_15m[-1] >= closes_15m[-2])
+    )
+    rsi_oversold_turn = (
+        (rsi14_15m <= 38.0)
+        and (closes_15m[-1] > closes_15m[-2])
+        and (synced_15m[-1].close >= synced_15m[-1].open)
+    )
+    has_15m_rsi_bullish_divergence = bool(rsi_bull_div or rsi_oversold_turn)
+
+    is_false_breakdown_spring = structural_4h_classification == "FALSE_BREAKDOWN_SPRING"
+    if (not is_false_breakdown_spring) and len(synced_15m) >= 22:
+        prior_low_20 = min(c.low for c in synced_15m[-22:-2])
+        sweep_low = min(synced_15m[-2].low, synced_15m[-1].low)
+        reclaimed = synced_15m[-1].close > prior_low_20 and synced_15m[-1].close > synced_15m[-1].open
+        is_false_breakdown_spring = bool((sweep_low < prior_low_20) and reclaimed)
+
+    prior_swing_low_5 = min(lows_15m[-6:-1]) if len(lows_15m) >= 6 else min(lows_15m)
+    ext_atr = ((cur_price - prior_swing_low_5) / atr_15m) if atr_15m > 0.0 else 0.0
+    is_extended_top = (ext_atr > MAX_EXTENSION_FROM_SWING_LOW_ATR) and (rsi14_15m >= 70.0)
+
+    eff_allow_bearish = bool(allow_bearish_reversal) and (strategy_profile != "conservative")
+    spot_reversal_confirmation: Dict[str, Any] = {
+        "score": 0,
+        "accepted": False,
+        "k1_mss_body_close": False,
+        "net_profit_pct": 0.0,
+        "risk_reward_ratio": 0.0,
+        "is_counter_trend": False,
+    }
+    if regime_enum == MarketRegime.BEARISH_CORRECTION:
+        prev_swing_high_4 = max(max(c.open, c.close) for c in synced_15m[-5:-1])
+        k1_mss = (
+            (synced_15m[-1].close > synced_15m[-1].open)
+            and (synced_15m[-1].close > prev_swing_high_4)
+            and (synced_15m[-1].close >= ema9_15m)
+        )
+        vol_window = vols_15m[-21:-1] if len(vols_15m) >= 2 else vols_15m
+        avg_vol_20 = (sum(vol_window) / len(vol_window)) if vol_window else 0.0
+        rsi_lookback = [
+            calculate_rsi_14(closes_15m[:idx], 14)
+            for idx in range(max(15, len(closes_15m) - 6), len(closes_15m) + 1)
+        ]
+        recent_min_rsi = min(rsi_lookback) if rsi_lookback else rsi14_15m
+        has_wick_washout = any(
+            (min(c.open, c.close) - c.low) > max(1e-12, abs(c.close - c.open)) * 0.8
+            for c in synced_15m[-5:]
+        )
+        k2_cap = (
+            (recent_min_rsi <= 38.0)
+            or (avg_vol_20 > 0.0 and synced_15m[-1].volume >= avg_vol_20 * 1.2)
+            or has_wick_washout
+            or any(c.low <= bb_lower * 1.003 for c in synced_15m[-5:])
+        )
+        k3_div = has_15m_rsi_bullish_divergence or (recent_min_rsi <= 40.0 and rsi14_15m > recent_min_rsi)
+        res_target = max(res_15m, res_1h, cur_price * 1.028)
+        stop_ref = min(lows_15m[-6:]) * 0.996
+        fee_spec = ExchangeFeeRegistry.official_spec_for(exchange, pair)
+        net_target_pct = compute_net_profit_pct(cur_price, res_target, fee_spec, use_maker=False)
+        rr_ratio = max(0.0, (res_target - cur_price) / max(1e-9, cur_price - stop_ref))
+        k4_retest = (
+            (at_verified_support or cur_price <= ema21_15m * 1.015)
+            and rr_ratio >= 1.5
+            and net_target_pct >= max(1.10, float(bearish_min_net_pct))
+        )
+        spot_reversal_confirmation = evaluate_spot_reversal_confirmation(
+            k1_mss_body_close=k1_mss,
+            k2_capitulation=k2_cap,
+            k3_rsi_bullish_divergence=k3_div,
+            k4_retest_or_fvg_with_rr=k4_retest,
+            net_profit_pct=net_target_pct,
+            risk_reward_ratio=rr_ratio,
+            is_counter_trend=True,
+            min_net_entry_pct=max(1.10, float(bearish_min_net_pct)),
+        )
+
+    stale_threshold_ms = max(int(candle_refresh_15m_sec) * 1000 * 4, 600_000)
+    candles_stale = (
+        candles_15m_fetched_at_ms > 0
+        and (now_ms - candles_15m_fetched_at_ms) > stale_threshold_ms
+    )
+
+    is_no_trade_zone = regime_enum == MarketRegime.STRONG_DOWNTREND
+    decision_detail = ""
+    if candles_stale:
+        entry_signal_ready = False
+        decision_detail = "Candle 15m kadaluarsa (stale)"
+    elif is_no_trade_zone:
+        entry_signal_ready = False
+        decision_detail = "STRONG_DOWNTREND (WAIT & SEE / NO-TRADE ZONE)"
+    elif is_extended_top:
+        entry_signal_ready = False
+        decision_detail = f"ATR extension {ext_atr:.2f} > {MAX_EXTENSION_FROM_SWING_LOW_ATR:.1f} & RSI overbought"
+    elif regime_enum in (MarketRegime.STRONG_BULLISH, MarketRegime.WEAK_BULLISH):
+        if strategy_profile == "conservative":
+            entry_signal_ready = (cur_price >= ema21_15m) and (ema9_15m >= ema21_15m) and (macd_hist_15m >= 0.0) and (rsi14_15m < 72.0)
+        else:
+            entry_signal_ready = (rsi14_15m < 75.0) and (cur_price >= ema21_15m * 0.99 or ema9_15m >= ema21_15m or at_verified_support)
+        if not entry_signal_ready:
+            decision_detail = f"Pullback/momentum {regime_enum.value} belum selaras (RSI={rsi14_15m:.1f})"
+    elif regime_enum == MarketRegime.SIDEWAYS_RANGING:
+        if strategy_profile == "conservative":
+            entry_signal_ready = at_verified_support and (rsi14_15m <= 50.0)
+        else:
+            entry_signal_ready = (rsi14_15m < 70.0) and (at_verified_support or ema9_15m >= ema21_15m or rsi14_15m <= 55.0)
+        if not entry_signal_ready:
+            decision_detail = f"Sideways menunggu support / pullback (RSI={rsi14_15m:.1f})"
+    else:  # BEARISH_CORRECTION
+        entry_signal_ready = bool(eff_allow_bearish and spot_reversal_confirmation.get("accepted"))
+        if not entry_signal_ready:
+            decision_detail = (
+                f"Bearish Correction menunggu konfirmasi reversal Spot "
+                f"(skor={spot_reversal_confirmation.get('score', 0)}/4, k1={spot_reversal_confirmation.get('k1_mss_body_close')})"
+            )
+
+    last_bar_ts = int(synced_15m[-1].timestamp_ms)
+    signal_bucket = max(1, last_bar_ts // 900_000)
+    return {
+        "market_regime": regime_enum.value,
+        "regime_score": regime_score,
+        "structural_4h_classification": structural_4h_classification,
+        "has_15m_60m_bullish_reversal": False,
+        "at_verified_support_60m_or_4h": bool(at_verified_support),
+        "has_15m_rsi_bullish_divergence": bool(has_15m_rsi_bullish_divergence),
+        "is_false_breakdown_spring": bool(is_false_breakdown_spring),
+        "atr_4h_pct": round(float(atr_4h_pct), 4),
+        "rsi14_15m": round(float(rsi14_15m), 2),
+        "ema9_15m": round(float(ema9_15m), 6),
+        "ema21_15m": round(float(ema21_15m), 6),
+        "entry_signal_ready": bool(entry_signal_ready),
+        "is_no_trade_zone": bool(is_no_trade_zone),
+        "candles_stale": bool(candles_stale),
+        "candles_15m_count": len(c15),
+        "candles_updated_at_ms": int(candles_15m_fetched_at_ms),
+        "allow_bearish_spot_reversal_entry": bool(eff_allow_bearish and not is_no_trade_zone),
+        "spot_reversal_confirmation": spot_reversal_confirmation,
+        "decision_detail": decision_detail,
+        "signal_bucket": signal_bucket,
+    }
 
 
 # =============================================================================
@@ -2031,6 +2334,9 @@ class VpsBotRuntime:
         self.last_market_context: Dict[str, Any] = {}
         self.heartbeat_error_count = 0
         self.last_heartbeat_error = ""
+        # Strictly in-memory candle cache keyed by (exchange, pair, interval) -> (fetched_at_ms, candle_dicts).
+        # NEVER serialized to SQLite or Neon PostgreSQL snapshots.
+        self._candle_cache: Dict[Tuple[str, str, str], Tuple[int, List[Dict[str, Any]]]] = {}
         # Strictly in-memory observability ring buffer for skipped/blocked decisions.
         # MUST NOT be persisted to SQLite, last_market_context, or Neon snapshots.
         self._decision_reasons: List[Dict[str, Any]] = []
@@ -2163,6 +2469,15 @@ class VpsBotRuntime:
         market_ctx_clean = copy.deepcopy(self.last_market_context)
         if isinstance(market_ctx_clean, dict):
             market_ctx_clean.pop("heartbeat_ms", None)
+            market_ctx_clean.pop("candles", None)
+            if isinstance(market_ctx_clean.get("pair_signals"), dict):
+                cleaned_ps: Dict[str, Any] = {}
+                for pk, pv in market_ctx_clean["pair_signals"].items():
+                    if isinstance(pv, dict):
+                        pv_clean = dict(pv)
+                        pv_clean.pop("candles", None)
+                        cleaned_ps[pk] = pv_clean
+                market_ctx_clean["pair_signals"] = cleaned_ps
 
         snap = _sanitize_json_tree(
             {
@@ -2430,6 +2745,8 @@ class VpsBotRuntime:
         actual_coin_qty: Optional[float] = None,
         actual_fee_base: Optional[float] = None,
         actual_fee_quote: Optional[float] = None,
+        allow_bearish_spot_reversal_entry: bool = False,
+        spot_reversal_confirmation: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[TrancheRecoveryCycle], str]:
         """
         [FIX: AUDIT-4] Opens Tranche 1 atomically in SQLite with Safe_Max_Pairs & cooldown governor,
@@ -2462,6 +2779,8 @@ class VpsBotRuntime:
                     market_regime=effective_regime,
                     structural_4h_classification=effective_4h,
                     has_15m_60m_bullish_reversal=has_15m_60m_bullish_reversal,
+                    allow_bearish_spot_reversal_entry=allow_bearish_spot_reversal_entry,
+                    spot_reversal_confirmation=spot_reversal_confirmation,
                 )
                 if not regime_allowed:
                     self._record_log(ex, pr, "REGIME_SAFETY_LOCK", regime_reason, fill_price, "SKIPPED")
@@ -3484,8 +3803,15 @@ class VpsBotRuntime:
 
         has_rev = bool(sig.get("has_15m_60m_bullish_reversal") or market_ctx.get("has_15m_60m_bullish_reversal", False))
         no_trade = bool(sig.get("is_no_trade_zone") or market_ctx.get("is_no_trade_zone", False))
+        candles_stale = bool(sig.get("candles_stale") or market_ctx.get("stale_candles") or market_ctx.get("candles_stale", False))
         entry_ready_flag = sig.get("entry_signal_ready", market_ctx.get("entry_signal_ready"))
-        entry_ready = (not no_trade) and (bool(entry_ready_flag) if entry_ready_flag is not None else (eff_regime is not None))
+        entry_ready = (not no_trade) and (not candles_stale) and (
+            bool(entry_ready_flag) if entry_ready_flag is not None else (eff_regime is not None)
+        )
+        allow_bearish = bool(
+            sig.get("allow_bearish_spot_reversal_entry", market_ctx.get("allow_bearish_spot_reversal_entry", False))
+        )
+        spot_rev_conf = sig.get("spot_reversal_confirmation") or market_ctx.get("spot_reversal_confirmation")
         return {
             "market_regime": eff_regime,
             "structural_4h_classification": eff_4h,
@@ -3495,8 +3821,54 @@ class VpsBotRuntime:
             "is_false_breakdown_spring": bool(spring) if spring is not None else False,
             "atr_4h_pct": atr_4h_pct,
             "entry_signal_ready": entry_ready,
+            "candles_stale": candles_stale,
+            "allow_bearish_spot_reversal_entry": allow_bearish,
+            "spot_reversal_confirmation": spot_rev_conf if isinstance(spot_rev_conf, dict) else None,
+            "decision_detail": str(sig.get("decision_detail") or ""),
             "signal_bucket": sig.get("signal_bucket") or market_ctx.get("signal_bucket"),
         }
+
+    def _refresh_pair_candles_outside_lock(
+        self,
+        adapter: ExchangeAdapter,
+        exchange: str,
+        pair: str,
+        ts_ms: int,
+        refresh_15m_sec: int,
+    ) -> Dict[str, Tuple[int, List[Dict[str, Any]]]]:
+        """Refreshes stale/missing in-memory candles outside self._lock and returns the pair's cached intervals."""
+        ex_u = exchange.upper()
+        pr_u = pair.upper()
+        ttl_15m_ms = max(15, int(refresh_15m_sec)) * 1000
+        interval_specs = (
+            ("15m", 120, ttl_15m_ms),
+            ("1h", 80, max(120_000, ttl_15m_ms * 3)),
+            ("4h", 60, max(300_000, ttl_15m_ms * 5)),
+            ("1d", 220, max(600_000, ttl_15m_ms * 10)),
+        )
+        with self._lock:
+            existing = {iv: self._candle_cache.get((ex_u, pr_u, iv)) for iv, _, _ in interval_specs}
+
+        out: Dict[str, Tuple[int, List[Dict[str, Any]]]] = {}
+        for iv, limit, ttl_ms in interval_specs:
+            cached = existing.get(iv)
+            need_fetch = cached is None or not cached[1] or (ts_ms - int(cached[0])) >= ttl_ms
+            if need_fetch:
+                try:
+                    fetched = adapter.fetch_candles(pr_u, interval=iv, limit=limit)
+                except Exception as exc:  # noqa: BLE001
+                    self._log_decision_reason(ex_u, pr_u, "CANDLE_FETCH_ERROR", f"{iv}: {exc}", now_ms=ts_ms)
+                    fetched = []
+                if isinstance(fetched, list) and fetched:
+                    with self._lock:
+                        self._candle_cache[(ex_u, pr_u, iv)] = (ts_ms, fetched)
+                    out[iv] = (ts_ms, fetched)
+                    continue
+            if cached is not None and cached[1]:
+                out[iv] = cached
+            else:
+                out[iv] = (0, [])
+        return out
 
     def _reconcile_pending_orders_step(self, now_ms: int) -> None:
         with self._lock:
@@ -3694,16 +4066,26 @@ class VpsBotRuntime:
         # Step 1: Reconcile pending exchange orders BEFORE any new entry or SO
         self._reconcile_pending_orders_step(ts_ms)
 
-        # Step 2: Fetch public tickers & optional live balances OUTSIDE mutex
+        # Step 2: Fetch public tickers, OHLCV candles, & optional live balances OUTSIDE mutex
         pairs_to_poll = {(ex, pr) for _, ex, pr in open_snapshot}
         for pr in active_pairs:
             pairs_to_poll.add((target_ex, pr))
 
+        strategy_profile = _env_strategy_profile()
+        candle_sync_enabled = _env_bool("VPS_CANDLE_SYNC_ENABLED", True)
+        allow_bearish_reversal = _env_bool("ALLOW_BEARISH_CORRECTION_REVERSAL_ENTRY", True)
+        bearish_min_net_pct = _env_float("BEARISH_MIN_NET_ENTRY_PCT", 1.10, 1.10, 10.0)
+        default_so_mult = 1.5 if strategy_profile == "conservative" else (1.1 if strategy_profile == "aggressive_paper" else 1.2)
+        so_atr_mult = _env_float("SO_ATR_MULTIPLIER", default_so_mult, 1.0, 2.0)
+        refresh_15m_sec = _env_int("CANDLE_REFRESH_15M_SEC", 60, 15, 3600)
+
         quotes: Dict[Tuple[str, str], Tuple[float, float, float]] = {}
+        derived_pair_signals: Dict[str, Dict[str, Any]] = {}
         for ex, pr in sorted(pairs_to_poll):
             adapter = self._adapters.get(ex)
             if adapter is None:
                 continue
+            cur_px_for_candles = 0.0
             try:
                 tk = adapter.fetch_ticker(pr)
                 if tk.last > 0 or tk.bid > 0:
@@ -3711,9 +4093,37 @@ class VpsBotRuntime:
                     ask = tk.ask if tk.ask > 0 else tk.last
                     last = tk.last if tk.last > 0 else bid
                     quotes[(ex, pr)] = (last, bid, ask)
+                    cur_px_for_candles = last
             except ExchangeAdapterError as exc:
                 self._log_decision_reason(ex, pr, "TICKER_FETCH_ERROR", str(exc), now_ms=ts_ms)
                 continue
+
+            if candle_sync_enabled and cur_px_for_candles > 0.0:
+                cached_by_iv = self._refresh_pair_candles_outside_lock(
+                    adapter=adapter,
+                    exchange=ex,
+                    pair=pr,
+                    ts_ms=ts_ms,
+                    refresh_15m_sec=refresh_15m_sec,
+                )
+                c15_ts, c15_rows = cached_by_iv.get("15m", (0, []))
+                derived_sig = _derive_pair_signal_from_candles(
+                    exchange=ex,
+                    pair=pr,
+                    cur_price=cur_px_for_candles,
+                    now_ms=ts_ms,
+                    candles_15m=c15_rows,
+                    candles_1h=cached_by_iv.get("1h", (0, []))[1],
+                    candles_4h=cached_by_iv.get("4h", (0, []))[1],
+                    candles_1d=cached_by_iv.get("1d", (0, []))[1],
+                    strategy_profile=strategy_profile,
+                    allow_bearish_reversal=allow_bearish_reversal,
+                    bearish_min_net_pct=bearish_min_net_pct,
+                    candles_15m_fetched_at_ms=c15_ts,
+                    candle_refresh_15m_sec=refresh_15m_sec,
+                )
+                if derived_sig is not None:
+                    derived_pair_signals[f"{ex}|{pr}"] = derived_sig
 
         live_balance_sync_ok = vps_mode != "live_full"
         if vps_mode == "live_full":
@@ -3766,6 +4176,17 @@ class VpsBotRuntime:
                 self.last_market_context["pair_prices"] = pair_prices
                 if active_pairs and (target_ex, active_pairs[0]) in quotes:
                     self.last_market_context["price"] = quotes[(target_ex, active_pairs[0])][0]
+            if derived_pair_signals:
+                pair_sigs = dict(self.last_market_context.get("pair_signals") or {})
+                pair_sigs.update(derived_pair_signals)
+                self.last_market_context["pair_signals"] = pair_sigs
+                self.last_market_context["strategy_profile"] = strategy_profile
+                primary_key = f"{target_ex}|{active_pairs[0]}" if active_pairs else ""
+                if primary_key and primary_key in derived_pair_signals:
+                    p_sig = derived_pair_signals[primary_key]
+                    self.last_market_context["market_regime"] = p_sig["market_regime"]
+                    self.last_market_context["entry_signal_ready"] = p_sig["entry_signal_ready"]
+                    self.last_market_context["stale_candles"] = p_sig["candles_stale"]
             open_ids = [cid for cid, cyc in self.cycles.items() if not cyc.closed]
             market_ctx = copy.deepcopy(self.last_market_context)
             struct_4h_snap = copy.deepcopy(self.last_structural_4h)
@@ -3968,7 +4389,8 @@ class VpsBotRuntime:
                 at_verified_support_60m_or_4h=sig_ctx["at_verified_support_60m_or_4h"],
                 has_15m_rsi_bullish_divergence=sig_ctx["has_15m_rsi_bullish_divergence"],
                 is_false_breakdown_spring=sig_ctx["is_false_breakdown_spring"],
-                min_drawdown_pct=float(cfg.get("dca_trigger_drop_pct", 1.8)),
+                min_drawdown_pct=float(cfg.get("dca_trigger_drop_pct", DEFAULT_DCA_TRIGGER_DROP_PCT)),
+                atr_multiplier=so_atr_mult,
             )
             if not so_dec.should_deploy_safety_order:
                 self._log_decision_reason(cyc_snap.exchange, cyc_snap.pair, "SO_NOT_TRIGGERED", so_dec.reason, now_ms=ts_ms)
@@ -4098,7 +4520,7 @@ class VpsBotRuntime:
                         f"{len(open_on_ex)}/{int(cfg.get('max_open_positions', 2))} posisi terbuka",
                         now_ms=ts_ms,
                     )
-                    break
+                    continue
                 exp_gate = _EXPOSURE_GOVERNOR.evaluate_entry_exposure(
                     exchange=target_ex,
                     pair=pair,
@@ -4115,7 +4537,7 @@ class VpsBotRuntime:
                 if breached:
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_DAILY_LOSS_BREAKER", breach_msg, now_ms=ts_ms)
                     self._record_log(target_ex, pair, "DAILY_LOSS_BREAKER", breach_msg, 0.0, "WARNING")
-                    break
+                    continue
 
                 q_tuple = quotes.get((target_ex, pair))
                 if q_tuple is None and vps_mode == "live_full":
@@ -4135,14 +4557,17 @@ class VpsBotRuntime:
 
                 sig_ctx = self._extract_signal_context_for_pair(target_ex, pair, market_ctx, struct_4h_snap, entry_px)
                 if not sig_ctx["entry_signal_ready"]:
-                    sig_code = "ENTRY_SKIP_STALE_CANDLES" if bool(market_ctx.get("stale_candles") or market_ctx.get("candles_stale")) else "ENTRY_SKIP_SIGNAL_NOT_READY"
-                    self._log_decision_reason(target_ex, pair, sig_code, "Sinyal entry belum siap / stale candles", now_ms=ts_ms)
+                    sig_code = "ENTRY_SKIP_STALE_CANDLES" if sig_ctx.get("candles_stale") else "ENTRY_SKIP_SIGNAL_NOT_READY"
+                    sig_detail = sig_ctx.get("decision_detail") or "Sinyal entry belum siap / stale candles"
+                    self._log_decision_reason(target_ex, pair, sig_code, sig_detail, now_ms=ts_ms)
                     continue
 
                 regime_ok, _regime_reason = evaluate_market_regime_entry_gate(
                     market_regime=sig_ctx["market_regime"],
                     structural_4h_classification=sig_ctx["structural_4h_classification"],
                     has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                    allow_bearish_spot_reversal_entry=sig_ctx["allow_bearish_spot_reversal_entry"],
+                    spot_reversal_confirmation=sig_ctx["spot_reversal_confirmation"],
                 )
                 if not regime_ok:
                     reg_code = "ENTRY_SKIP_ATR_EXTENSION" if "atr" in str(_regime_reason).lower() else "ENTRY_SKIP_REGIME_GATE"
@@ -4193,6 +4618,8 @@ class VpsBotRuntime:
                     market_regime=sig_ctx["market_regime"],
                     structural_4h_classification=sig_ctx["structural_4h_classification"],
                     has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                    allow_bearish_spot_reversal_entry=sig_ctx["allow_bearish_spot_reversal_entry"],
+                    spot_reversal_confirmation=sig_ctx["spot_reversal_confirmation"],
                 )
             elif vps_mode == "live_full":
                 adapter = self._adapters.get(target_ex)

@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -498,6 +499,60 @@ class ExchangeAdapter(ABC):
 
         return ProfitGuardExecutor.precision_spec_for(self.exchange_name, pair)
 
+    def fetch_candles(
+        self,
+        pair: str,
+        interval: str = "15m",
+        limit: int = 250,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetches public read-only OHLCV candles sorted ascending by `timestamp_ms`.
+        Safe default returns [] so test/mock adapters without candle overrides remain compatible.
+        """
+        return []
+
+
+_INTERVAL_TO_SECONDS: Dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
+def _normalize_candle_rows(rows: List[Dict[str, Any]], limit: int) -> List[Dict[str, Any]]:
+    by_ts: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        try:
+            raw_ts = int(float(row.get("timestamp_ms") or 0))
+            if raw_ts <= 0:
+                continue
+            ts_ms = raw_ts if raw_ts > 10_000_000_000 else raw_ts * 1000
+            o = float(row.get("open") or 0.0)
+            c = float(row.get("close") or 0.0)
+            h = float(row.get("high") or o)
+            l = float(row.get("low") or o)
+            v = float(row.get("volume") or 0.0)
+            if not (math.isfinite(o) and math.isfinite(c) and math.isfinite(h) and math.isfinite(l) and math.isfinite(v)):
+                continue
+            if o <= 0.0 or c <= 0.0:
+                continue
+            by_ts[ts_ms] = {
+                "timestamp_ms": ts_ms,
+                "open": o,
+                "high": max(h, o, c),
+                "low": max(1e-12, min(l, o, c)),
+                "close": c,
+                "volume": max(0.0, v),
+            }
+        except (TypeError, ValueError):
+            continue
+    ordered = [by_ts[k] for k in sorted(by_ts.keys())]
+    safe_limit = max(1, int(limit))
+    return ordered[-safe_limit:]
+
 
 def _positive_decimal_or_none(value: Any) -> Optional[Decimal]:
     try:
@@ -874,6 +929,74 @@ class IndodaxAdapter(ExchangeAdapter):
             logger.warning("Indodax fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
             return fallback
 
+    def fetch_candles(
+        self,
+        pair: str,
+        interval: str = "15m",
+        limit: int = 250,
+    ) -> List[Dict[str, Any]]:
+        iv_map = {
+            "1m": "1",
+            "5m": "5",
+            "15m": "15",
+            "1h": "60",
+            "4h": "240",
+            "1d": "1D",
+        }
+        iv = str(interval or "15m").strip().lower()
+        tf = iv_map.get(iv, "15")
+        bar_sec = _INTERVAL_TO_SECONDS.get(iv, 900)
+        safe_limit = max(1, min(1000, int(limit)))
+        pr = pair.strip().upper()
+        sym = pr.replace("/", "")
+        to_sec = int(time.time())
+        from_sec = max(0, to_sec - safe_limit * bar_sec)
+        url = (
+            "https://indodax.com/tradingview/history_v2"
+            f"?symbol={urllib_parse.quote(sym)}&tf={urllib_parse.quote(tf)}"
+            f"&from={from_sec}&to={to_sec}"
+        )
+        try:
+            data = self.http.request_json("GET", url, retry_on_error=True)
+            parsed: List[Dict[str, Any]] = []
+            if isinstance(data, list):
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    parsed.append(
+                        {
+                            "timestamp_ms": item.get("time"),
+                            "open": item.get("open"),
+                            "high": item.get("high"),
+                            "low": item.get("low"),
+                            "close": item.get("close"),
+                            "volume": item.get("volume", 0.0),
+                        }
+                    )
+            elif isinstance(data, dict):
+                t_arr = data.get("t") or []
+                o_arr = data.get("o") or []
+                h_arr = data.get("h") or []
+                l_arr = data.get("l") or []
+                c_arr = data.get("c") or []
+                v_arr = data.get("v") or []
+                count = min(len(t_arr), len(o_arr), len(h_arr), len(l_arr), len(c_arr))
+                for idx in range(count):
+                    parsed.append(
+                        {
+                            "timestamp_ms": t_arr[idx],
+                            "open": o_arr[idx],
+                            "high": h_arr[idx],
+                            "low": l_arr[idx],
+                            "close": c_arr[idx],
+                            "volume": v_arr[idx] if idx < len(v_arr) else 0.0,
+                        }
+                    )
+            return _normalize_candle_rows(parsed, safe_limit)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Indodax fetch_candles gagal (%s %s): %s", pr, iv, redact_secrets(str(exc), self._secrets()))
+            return []
+
     def cancel_order(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
         pr = pair.strip().upper()
         params: Dict[str, Any] = {"pair": self._symbol(pr), "order_id": order_id}
@@ -1126,6 +1249,41 @@ class BinanceAdapter(ExchangeAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.warning("Binance fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
             return fallback
+
+    def fetch_candles(
+        self,
+        pair: str,
+        interval: str = "15m",
+        limit: int = 250,
+    ) -> List[Dict[str, Any]]:
+        iv_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d"}
+        iv = iv_map.get(str(interval or "15m").strip().lower(), "15m")
+        safe_limit = max(1, min(1000, int(limit)))
+        pr = pair.strip().upper()
+        sym = self._symbol(pr)
+        url = f"{self.BASE_URL}/api/v3/klines?symbol={urllib_parse.quote(sym)}&interval={urllib_parse.quote(iv)}&limit={safe_limit}"
+        try:
+            data = self.http.request_json("GET", url, retry_on_error=True)
+            if not isinstance(data, list):
+                return []
+            parsed: List[Dict[str, Any]] = []
+            for row in data:
+                if not isinstance(row, (list, tuple)) or len(row) < 6:
+                    continue
+                parsed.append(
+                    {
+                        "timestamp_ms": row[0],
+                        "open": row[1],
+                        "high": row[2],
+                        "low": row[3],
+                        "close": row[4],
+                        "volume": row[5],
+                    }
+                )
+            return _normalize_candle_rows(parsed, safe_limit)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Binance fetch_candles gagal (%s %s): %s", pr, iv, redact_secrets(str(exc), self._secrets()))
+            return []
 
 
 class HtxAdapter(ExchangeAdapter):
@@ -1416,6 +1574,50 @@ class HtxAdapter(ExchangeAdapter):
         except Exception as exc:  # noqa: BLE001
             logger.warning("HTX fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
             return fallback
+
+    def fetch_candles(
+        self,
+        pair: str,
+        interval: str = "15m",
+        limit: int = 250,
+    ) -> List[Dict[str, Any]]:
+        period_map = {
+            "1m": "1min",
+            "5m": "5min",
+            "15m": "15min",
+            "1h": "60min",
+            "4h": "4hour",
+            "1d": "1day",
+        }
+        iv = str(interval or "15m").strip().lower()
+        period = period_map.get(iv, "15min")
+        safe_limit = max(1, min(2000, int(limit)))
+        pr = pair.strip().upper()
+        sym = self._symbol(pr)
+        url = f"{self.BASE_URL}/market/history/kline?symbol={urllib_parse.quote(sym)}&period={urllib_parse.quote(period)}&size={safe_limit}"
+        try:
+            data = self.http.request_json("GET", url, retry_on_error=True)
+            rows = (data or {}).get("data") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                return []
+            parsed: List[Dict[str, Any]] = []
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                parsed.append(
+                    {
+                        "timestamp_ms": item.get("id"),
+                        "open": item.get("open"),
+                        "high": item.get("high"),
+                        "low": item.get("low"),
+                        "close": item.get("close"),
+                        "volume": item.get("vol", item.get("volume", 0.0)),
+                    }
+                )
+            return _normalize_candle_rows(parsed, safe_limit)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("HTX fetch_candles gagal (%s %s): %s", pr, iv, redact_secrets(str(exc), self._secrets()))
+            return []
 
 
 def build_exchange_adapters(
