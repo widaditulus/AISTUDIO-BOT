@@ -1,0 +1,1049 @@
+"""
+Server-side Spot-only Exchange Adapters for Indodax, Binance, and HTX.
+
+Security & Reliability Invariants:
+- Spot only (zero Futures/margin/leverage endpoints).
+- MakerFirstLiveGate.ENABLED stays False by default unless explicitly instructed.
+- API keys & secrets are read strictly from environment variables (never hardcoded,
+  never persisted to SQLite/disk, never returned in API payloads, always redacted in logs).
+- Exponential backoff applies only to idempotent reads / HTTP 429 / 5xx; order POSTs
+  are NEVER blindly retried to prevent duplicate fills (rely on deterministic clientOrderId
+  + reconciliation instead).
+- Simple per-exchange circuit breaker trips after consecutive upstream failures.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
+
+logger = logging.getLogger(__name__)
+
+# Compile-time safety mirror of Android MakerFirstLiveGate.ENABLED = false.
+MAKER_FIRST_LIVE_GATE_ENABLED: bool = False
+
+ENV_ENABLE_LIVE_VPS = "ENABLE_LIVE_VPS_EXECUTION"
+
+_EXCHANGE_CREDENTIAL_ENV: Dict[str, Tuple[str, str]] = {
+    "INDODAX": ("INDODAX_API_KEY", "INDODAX_API_SECRET"),
+    "BINANCE": ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
+    "HTX": ("HTX_API_KEY", "HTX_API_SECRET"),
+}
+
+_SECRET_PATTERN = re.compile(
+    r"(?i)(api[_-]?key|api[_-]?secret|secret|signature|sign|x-api-token|x-mbx-apikey|accesskeyid|token|key)"
+    r"([\"']?\s*[:=]\s*[\"']?)([^\s,\"'&}]+)"
+)
+
+
+def is_live_vps_execution_enabled() -> bool:
+    return os.environ.get(ENV_ENABLE_LIVE_VPS, "").strip().lower() == "true"
+
+
+def get_exchange_credentials_from_env(exchange: str) -> Tuple[str, str]:
+    key_var, secret_var = _EXCHANGE_CREDENTIAL_ENV.get(exchange.strip().upper(), ("", ""))
+    if not key_var or not secret_var:
+        return "", ""
+    return os.environ.get(key_var, "").strip(), os.environ.get(secret_var, "").strip()
+
+
+def redact_secrets(text: str, extra_secrets: Optional[List[str]] = None) -> str:
+    """Scrubs sensitive credentials/tokens/signatures from error messages and logs."""
+    out = str(text or "")
+    candidates: List[str] = []
+    if extra_secrets:
+        candidates.extend(s for s in extra_secrets if s and len(s) >= 4)
+    for ex in _EXCHANGE_CREDENTIAL_ENV:
+        k, s = get_exchange_credentials_from_env(ex)
+        if k and len(k) >= 4:
+            candidates.append(k)
+        if s and len(s) >= 4:
+            candidates.append(s)
+    api_tok = os.environ.get("QUANTUM_API_TOKEN", "").strip()
+    if api_tok and len(api_tok) >= 4:
+        candidates.append(api_tok)
+    for secret in sorted(set(candidates), key=len, reverse=True):
+        out = out.replace(secret, "[REDACTED]")
+    out = _SECRET_PATTERN.sub(r"\1\2[REDACTED]", out)
+    return out
+
+
+class ExchangeAdapterError(RuntimeError):
+    """Sanitized exchange error with optional HTTP status code."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None, ambiguous: bool = False) -> None:
+        super().__init__(redact_secrets(message))
+        self.status_code = status_code
+        self.ambiguous = ambiguous
+
+
+class CircuitBreakerOpenError(ExchangeAdapterError):
+    """Raised when an exchange circuit breaker is open after repeated failures."""
+
+
+class LiveCredentialsMissingError(ExchangeAdapterError):
+    """Raised fail-closed when live execution is requested without env credentials."""
+
+
+@dataclass
+class TickerQuote:
+    exchange: str
+    pair: str
+    last: float
+    bid: float
+    ask: float
+    timestamp_ms: int
+
+
+@dataclass
+class OrderBookSnapshot:
+    exchange: str
+    pair: str
+    bids: List[Tuple[float, float]] = field(default_factory=list)
+    asks: List[Tuple[float, float]] = field(default_factory=list)
+    timestamp_ms: int = 0
+
+
+@dataclass
+class OrderExecutionResult:
+    exchange: str
+    pair: str
+    side: str
+    order_type: str
+    status: str  # "NEW" | "PARTIALLY_FILLED" | "FILLED" | "CANCELED" | "REJECTED" | "AMBIGUOUS"
+    outcome: str  # "ACCEPTED" | "POST_ONLY_REJECTED" | "REJECTED" | "AMBIGUOUS"
+    order_id: str = ""
+    client_order_id: str = ""
+    filled_qty: float = 0.0
+    avg_fill_price: float = 0.0
+    fee_quote: float = 0.0
+    message: str = ""
+    timestamp_ms: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "exchange": self.exchange,
+            "pair": self.pair,
+            "side": self.side,
+            "order_type": self.order_type,
+            "status": self.status,
+            "outcome": self.outcome,
+            "order_id": self.order_id,
+            "client_order_id": self.client_order_id,
+            "filled_qty": self.filled_qty,
+            "avg_fill_price": self.avg_fill_price,
+            "fee_quote": self.fee_quote,
+            "message": redact_secrets(self.message),
+            "timestamp_ms": self.timestamp_ms,
+        }
+
+
+class SimpleCircuitBreaker:
+    """Thread-safe consecutive-failure circuit breaker per exchange."""
+
+    def __init__(
+        self,
+        failure_threshold: int = 5,
+        reset_timeout_sec: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.reset_timeout_sec = max(1.0, float(reset_timeout_sec))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._consecutive_failures = 0
+        self._opened_at: Optional[float] = None
+        self._last_error = ""
+
+    def allow_request(self) -> bool:
+        with self._lock:
+            if self._opened_at is None:
+                return True
+            if (self._clock() - self._opened_at) >= self.reset_timeout_sec:
+                # Half-open probe
+                return True
+            return False
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._opened_at = None
+            self._last_error = ""
+
+    def record_failure(self, err: str) -> None:
+        with self._lock:
+            self._consecutive_failures += 1
+            self._last_error = redact_secrets(err)[:200]
+            if self._consecutive_failures >= self.failure_threshold and self._opened_at is None:
+                self._opened_at = self._clock()
+
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._opened_at is None:
+                return False
+            return (self._clock() - self._opened_at) < self.reset_timeout_sec
+
+    @property
+    def last_error(self) -> str:
+        with self._lock:
+            return self._last_error
+
+    @property
+    def consecutive_failures(self) -> int:
+        with self._lock:
+            return self._consecutive_failures
+
+
+# Transport signature: (method, url, headers, body_bytes, timeout_sec) -> (status_code, body_text)
+HttpTransport = Callable[[str, str, Dict[str, str], Optional[bytes], float], Tuple[int, str]]
+
+
+def default_urllib_transport(
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    body: Optional[bytes],
+    timeout_sec: float,
+) -> Tuple[int, str]:
+    req = urllib_request.Request(url=url, data=body, headers=headers, method=method.upper())
+    try:
+        with urllib_request.urlopen(req, timeout=timeout_sec) as resp:  # nosec B310
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib_error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
+        return int(exc.code), raw
+
+
+class ExchangeHttpClient:
+    """HTTP client with exponential backoff for idempotent calls and secret redaction."""
+
+    def __init__(
+        self,
+        exchange_name: str,
+        transport: Optional[HttpTransport] = None,
+        timeout_sec: float = 12.0,
+        max_retries: int = 3,
+        base_backoff_sec: float = 0.4,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        circuit_breaker: Optional[SimpleCircuitBreaker] = None,
+    ) -> None:
+        self.exchange_name = exchange_name.upper()
+        self._transport = transport or default_urllib_transport
+        self.timeout_sec = max(1.0, float(timeout_sec))
+        self.max_retries = max(0, int(max_retries))
+        self.base_backoff_sec = max(0.0, float(base_backoff_sec))
+        self._sleep = sleep_fn
+        self.breaker = circuit_breaker or SimpleCircuitBreaker()
+
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        body: Optional[bytes] = None,
+        *,
+        retry_on_error: bool = True,
+        extra_secrets: Optional[List[str]] = None,
+    ) -> Any:
+        if not self.breaker.allow_request():
+            raise CircuitBreakerOpenError(
+                f"{self.exchange_name} circuit breaker aktif sementara setelah error beruntun."
+            )
+        hdrs = {"Accept": "application/json", "User-Agent": "QuantPulse-VPS/1.0"}
+        if headers:
+            hdrs.update(headers)
+        attempts = (self.max_retries + 1) if retry_on_error else 1
+        last_exc: Optional[ExchangeAdapterError] = None
+        for attempt in range(attempts):
+            try:
+                status, raw_text = self._transport(method, url, hdrs, body, self.timeout_sec)
+            except (TimeoutError, urllib_error.URLError, OSError) as exc:
+                safe_msg = redact_secrets(f"{self.exchange_name} network/timeout error: {type(exc).__name__}: {exc}", extra_secrets)
+                last_exc = ExchangeAdapterError(safe_msg, ambiguous=not retry_on_error)
+                self.breaker.record_failure(safe_msg)
+                if retry_on_error and attempt < attempts - 1:
+                    self._sleep(min(8.0, self.base_backoff_sec * (2 ** attempt)))
+                    continue
+                raise last_exc from exc
+
+            if status == 429 or 500 <= status < 600:
+                safe_msg = redact_secrets(f"{self.exchange_name} HTTP {status}: {raw_text[:180]}", extra_secrets)
+                last_exc = ExchangeAdapterError(safe_msg, status_code=status, ambiguous=(not retry_on_error and status >= 500))
+                self.breaker.record_failure(safe_msg)
+                if retry_on_error and attempt < attempts - 1:
+                    self._sleep(min(8.0, self.base_backoff_sec * (2 ** attempt)))
+                    continue
+                raise last_exc
+
+            if status >= 400:
+                safe_msg = redact_secrets(f"{self.exchange_name} HTTP {status}: {raw_text[:200]}", extra_secrets)
+                # 4xx client/order rejections should not trip the connectivity breaker unless auth/rate-limit
+                if status in (401, 403):
+                    self.breaker.record_failure(safe_msg)
+                raise ExchangeAdapterError(safe_msg, status_code=status, ambiguous=False)
+
+            try:
+                parsed = json.loads(raw_text) if raw_text else {}
+            except json.JSONDecodeError as exc:
+                safe_msg = redact_secrets(f"{self.exchange_name} respons JSON tidak valid.", extra_secrets)
+                self.breaker.record_failure(safe_msg)
+                raise ExchangeAdapterError(safe_msg, status_code=status, ambiguous=not retry_on_error) from exc
+
+            self.breaker.record_success()
+            return parsed
+
+        if last_exc is not None:
+            raise last_exc
+        raise ExchangeAdapterError(f"{self.exchange_name} gagal tanpa detail error.")
+
+
+class ExchangeAdapter(ABC):
+    """Uniform Spot-only adapter contract for Indodax, Binance, and HTX."""
+
+    exchange_name: str = ""
+
+    def __init__(
+        self,
+        http_client: Optional[ExchangeHttpClient] = None,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+    ) -> None:
+        env_key, env_secret = get_exchange_credentials_from_env(self.exchange_name)
+        self._api_key = (env_key if api_key is None else api_key).strip()
+        self._api_secret = (env_secret if api_secret is None else api_secret).strip()
+        self.http = http_client or ExchangeHttpClient(self.exchange_name)
+
+    def _secrets(self) -> List[str]:
+        return [s for s in (self._api_key, self._api_secret) if s]
+
+    def is_configured(self) -> bool:
+        return bool(self._api_key and self._api_secret)
+
+    def _require_credentials(self) -> None:
+        if not self.is_configured():
+            key_var, secret_var = _EXCHANGE_CREDENTIAL_ENV.get(self.exchange_name, ("API_KEY", "API_SECRET"))
+            raise LiveCredentialsMissingError(
+                f"Kredensial {self.exchange_name} belum dikonfigurasi di env VPS ({key_var}/{secret_var})."
+            )
+
+    def credentials_status(self) -> Dict[str, Any]:
+        return {
+            "exchange": self.exchange_name,
+            "configured": self.is_configured(),
+            "circuit_open": self.http.breaker.is_open(),
+            "consecutive_failures": self.http.breaker.consecutive_failures,
+            "last_error": redact_secrets(self.http.breaker.last_error, self._secrets()),
+        }
+
+    @abstractmethod
+    def fetch_ticker(self, pair: str) -> TickerQuote:
+        raise NotImplementedError
+
+    @abstractmethod
+    def fetch_orderbook(self, pair: str, depth: int = 5) -> OrderBookSnapshot:
+        raise NotImplementedError
+
+    @abstractmethod
+    def fetch_balances(self) -> Dict[str, float]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def place_spot_order(
+        self,
+        pair: str,
+        side: str,
+        order_type: str,
+        quantity: float,
+        price: Optional[float],
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> OrderExecutionResult:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_order_status(
+        self,
+        pair: str,
+        order_id: str = "",
+        client_order_id: str = "",
+    ) -> OrderExecutionResult:
+        raise NotImplementedError
+
+    @abstractmethod
+    def cancel_order(
+        self,
+        pair: str,
+        order_id: str = "",
+        client_order_id: str = "",
+    ) -> OrderExecutionResult:
+        raise NotImplementedError
+
+
+def _validate_spot_order_args(pair: str, side: str, order_type: str, quantity: float, client_order_id: str) -> Tuple[str, str, str]:
+    pr = pair.strip().upper()
+    sd = side.strip().upper()
+    ot = order_type.strip().upper()
+    if "/" not in pr:
+        raise ValueError(f"Format pair Spot tidak valid: {pair}")
+    if sd not in ("BUY", "SELL"):
+        raise ValueError(f"Side order Spot tidak valid: {side}")
+    if ot not in ("LIMIT", "MARKET"):
+        raise ValueError(f"Tipe order Spot tidak valid (hanya LIMIT/MARKET): {order_type}")
+    if quantity <= 0.0:
+        raise ValueError("Quantity order harus > 0.")
+    if not client_order_id or not client_order_id.strip():
+        raise ValueError("client_order_id deterministik wajib diisi.")
+    return pr, sd, ot
+
+
+class IndodaxAdapter(ExchangeAdapter):
+    exchange_name = "INDODAX"
+    PUBLIC_BASE = "https://indodax.com/api"
+    PRIVATE_URL = "https://indodax.com/tapi"
+
+    @staticmethod
+    def _symbol(pair: str) -> str:
+        base, quote = pair.strip().lower().split("/", 1)
+        return f"{base}_{quote}"
+
+    def _private_post(self, method_name: str, params: Dict[str, Any], *, retry_on_error: bool) -> Dict[str, Any]:
+        self._require_credentials()
+        payload = {"method": method_name, "nonce": str(int(time.time() * 1000))}
+        payload.update(params)
+        encoded = urllib_parse.urlencode(payload).encode("utf-8")
+        sig = hmac.new(self._api_secret.encode("utf-8"), encoded, hashlib.sha512).hexdigest()
+        headers = {
+            "Key": self._api_key,
+            "Sign": sig,
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+        data = self.http.request_json(
+            "POST",
+            self.PRIVATE_URL,
+            headers=headers,
+            body=encoded,
+            retry_on_error=retry_on_error,
+            extra_secrets=self._secrets(),
+        )
+        if not isinstance(data, dict) or int(data.get("success", 0)) != 1:
+            err_msg = redact_secrets(str((data or {}).get("error") or "Indodax API error"), self._secrets())
+            raise ExchangeAdapterError(f"Indodax {method_name} gagal: {err_msg}", ambiguous=False)
+        return data.get("return") or {}
+
+    def fetch_ticker(self, pair: str) -> TickerQuote:
+        sym = self._symbol(pair)
+        data = self.http.request_json("GET", f"{self.PUBLIC_BASE}/ticker/{sym}", retry_on_error=True)
+        ticker = (data or {}).get("ticker") or {}
+        last = float(ticker.get("last") or 0.0)
+        bid = float(ticker.get("buy") or last)
+        ask = float(ticker.get("sell") or last)
+        return TickerQuote(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp_ms=int(float(ticker.get("server_time") or time.time()) * 1000),
+        )
+
+    def fetch_orderbook(self, pair: str, depth: int = 5) -> OrderBookSnapshot:
+        sym = self._symbol(pair)
+        data = self.http.request_json("GET", f"{self.PUBLIC_BASE}/depth/{sym}", retry_on_error=True)
+        bids = [(float(p), float(q)) for p, q in ((data or {}).get("buy") or [])[:depth]]
+        asks = [(float(p), float(q)) for p, q in ((data or {}).get("sell") or [])[:depth]]
+        return OrderBookSnapshot(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            bids=bids,
+            asks=asks,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def fetch_balances(self) -> Dict[str, float]:
+        ret = self._private_post("getInfo", {}, retry_on_error=True)
+        raw_bal = ret.get("balance") or {}
+        return {str(k).upper(): float(v) for k, v in raw_bal.items() if float(v) >= 0.0}
+
+    def place_spot_order(
+        self,
+        pair: str,
+        side: str,
+        order_type: str,
+        quantity: float,
+        price: Optional[float],
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> OrderExecutionResult:
+        pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        base, quote = pr.split("/", 1)
+        sym = f"{base.lower()}_{quote.lower()}"
+        params: Dict[str, Any] = {
+            "pair": sym,
+            "type": sd.lower(),
+            "client_order_id": client_order_id[:32],
+            "order_type": "market" if (ot == "MARKET" or not MAKER_FIRST_LIVE_GATE_ENABLED and not post_only and ot == "MARKET") else "limit",
+        }
+        if params["order_type"] == "limit":
+            if price is None or price <= 0:
+                raise ValueError("Harga LIMIT wajib > 0.")
+            params["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
+        if sd == "BUY":
+            params[base.lower()] = f"{quantity:.8f}".rstrip("0").rstrip(".")
+        else:
+            params[base.lower()] = f"{quantity:.8f}".rstrip("0").rstrip(".")
+        try:
+            ret = self._private_post("trade", params, retry_on_error=False)
+            order_id = str(ret.get("order_id") or "")
+            filled = float(ret.get(f"receive_{base.lower()}" if sd == "BUY" else f"sold_{base.lower()}") or 0.0)
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=params["order_type"].upper(),
+                status="FILLED" if filled > 0 and params["order_type"] == "market" else "NEW",
+                outcome="ACCEPTED",
+                order_id=order_id,
+                client_order_id=client_order_id,
+                filled_qty=filled,
+                avg_fill_price=float(price or 0.0),
+                timestamp_ms=int(time.time() * 1000),
+            )
+        except ExchangeAdapterError as exc:
+            msg_l = str(exc).lower()
+            if post_only and ("post only" in msg_l or "post-only" in msg_l or "maker" in msg_l):
+                return OrderExecutionResult(
+                    exchange=self.exchange_name,
+                    pair=pr,
+                    side=sd,
+                    order_type="LIMIT",
+                    status="REJECTED",
+                    outcome="POST_ONLY_REJECTED",
+                    client_order_id=client_order_id,
+                    message=str(exc),
+                    timestamp_ms=int(time.time() * 1000),
+                )
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=params["order_type"].upper(),
+                status="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                outcome="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                client_order_id=client_order_id,
+                message=str(exc),
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+    def get_order_status(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        params: Dict[str, Any] = {"pair": self._symbol(pr)}
+        if order_id:
+            params["order_id"] = order_id
+        elif client_order_id:
+            params["client_order_id"] = client_order_id[:32]
+        else:
+            raise ValueError("order_id atau client_order_id wajib diisi.")
+        ret = self._private_post("getOrder", params, retry_on_error=True)
+        order = ret.get("order") or {}
+        raw_status = str(order.get("status") or "").lower()
+        status_map = {"open": "NEW", "filled": "FILLED", "cancelled": "CANCELED", "canceled": "CANCELED"}
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side=str(order.get("type") or "").upper(),
+            order_type="LIMIT",
+            status=status_map.get(raw_status, "AMBIGUOUS"),
+            outcome="ACCEPTED",
+            order_id=str(order.get("order_id") or order_id),
+            client_order_id=str(order.get("client_order_id") or client_order_id),
+            filled_qty=float(order.get("order_qty") or order.get("filled") or 0.0) if raw_status == "filled" else 0.0,
+            avg_fill_price=float(order.get("price") or 0.0),
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def cancel_order(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        params: Dict[str, Any] = {"pair": self._symbol(pr), "order_id": order_id}
+        if client_order_id and not order_id:
+            params["client_order_id"] = client_order_id[:32]
+        self._private_post("cancelOrder", params, retry_on_error=False)
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side="",
+            order_type="LIMIT",
+            status="CANCELED",
+            outcome="ACCEPTED",
+            order_id=order_id,
+            client_order_id=client_order_id,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+
+class BinanceAdapter(ExchangeAdapter):
+    exchange_name = "BINANCE"
+    BASE_URL = "https://api.binance.com"
+
+    @staticmethod
+    def _symbol(pair: str) -> str:
+        return pair.strip().upper().replace("/", "")
+
+    def _signed_request(self, method: str, path: str, params: Dict[str, Any], *, retry_on_error: bool) -> Any:
+        self._require_credentials()
+        qs_params = dict(params)
+        qs_params["timestamp"] = str(int(time.time() * 1000))
+        qs_params.setdefault("recvWindow", "5000")
+        query = urllib_parse.urlencode(qs_params)
+        sig = hmac.new(self._api_secret.encode("utf-8"), query.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{self.BASE_URL}{path}?{query}&signature={sig}"
+        headers = {"X-MBX-APIKEY": self._api_key}
+        return self.http.request_json(
+            method,
+            url,
+            headers=headers,
+            retry_on_error=retry_on_error,
+            extra_secrets=self._secrets(),
+        )
+
+    def fetch_ticker(self, pair: str) -> TickerQuote:
+        sym = self._symbol(pair)
+        data = self.http.request_json("GET", f"{self.BASE_URL}/api/v3/ticker/bookTicker?symbol={sym}", retry_on_error=True)
+        bid = float((data or {}).get("bidPrice") or 0.0)
+        ask = float((data or {}).get("askPrice") or bid)
+        last = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else max(bid, ask)
+        return TickerQuote(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def fetch_orderbook(self, pair: str, depth: int = 5) -> OrderBookSnapshot:
+        sym = self._symbol(pair)
+        lim = max(5, min(20, int(depth)))
+        data = self.http.request_json("GET", f"{self.BASE_URL}/api/v3/depth?symbol={sym}&limit={lim}", retry_on_error=True)
+        bids = [(float(p), float(q)) for p, q in ((data or {}).get("bids") or [])[:depth]]
+        asks = [(float(p), float(q)) for p, q in ((data or {}).get("asks") or [])[:depth]]
+        return OrderBookSnapshot(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            bids=bids,
+            asks=asks,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def fetch_balances(self) -> Dict[str, float]:
+        data = self._signed_request("GET", "/api/v3/account", {}, retry_on_error=True)
+        out: Dict[str, float] = {}
+        for item in (data or {}).get("balances") or []:
+            free = float(item.get("free") or 0.0)
+            if free > 0.0:
+                out[str(item.get("asset") or "").upper()] = free
+        return out
+
+    def place_spot_order(
+        self,
+        pair: str,
+        side: str,
+        order_type: str,
+        quantity: float,
+        price: Optional[float],
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> OrderExecutionResult:
+        pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        params: Dict[str, Any] = {
+            "symbol": self._symbol(pr),
+            "side": sd,
+            "type": "LIMIT_MAKER" if (ot == "LIMIT" and post_only) else ot,
+            "quantity": f"{quantity:.8f}".rstrip("0").rstrip("."),
+            "newClientOrderId": client_order_id[:36],
+        }
+        if ot == "LIMIT":
+            if price is None or price <= 0:
+                raise ValueError("Harga LIMIT wajib > 0.")
+            params["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
+            if not post_only:
+                params["timeInForce"] = "GTC"
+        try:
+            data = self._signed_request("POST", "/api/v3/order", params, retry_on_error=False)
+            executed = float((data or {}).get("executedQty") or 0.0)
+            cumm = float((data or {}).get("cummulativeQuoteQty") or 0.0)
+            avg_px = (cumm / executed) if (executed > 0 and cumm > 0) else float((data or {}).get("price") or price or 0.0)
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=ot,
+                status=str((data or {}).get("status") or "NEW").upper(),
+                outcome="ACCEPTED",
+                order_id=str((data or {}).get("orderId") or ""),
+                client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
+                filled_qty=executed,
+                avg_fill_price=avg_px,
+                timestamp_ms=int(time.time() * 1000),
+            )
+        except ExchangeAdapterError as exc:
+            msg_l = str(exc).lower()
+            # Never convert post-only reject silently to MARKET
+            if post_only and ("-2010" in msg_l or "immediately match" in msg_l or "maker" in msg_l):
+                return OrderExecutionResult(
+                    exchange=self.exchange_name,
+                    pair=pr,
+                    side=sd,
+                    order_type=ot,
+                    status="REJECTED",
+                    outcome="POST_ONLY_REJECTED",
+                    client_order_id=client_order_id,
+                    message=str(exc),
+                    timestamp_ms=int(time.time() * 1000),
+                )
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=ot,
+                status="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                outcome="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                client_order_id=client_order_id,
+                message=str(exc),
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+    def get_order_status(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        params: Dict[str, Any] = {"symbol": self._symbol(pr)}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id[:36]
+        else:
+            raise ValueError("order_id atau client_order_id wajib diisi.")
+        data = self._signed_request("GET", "/api/v3/order", params, retry_on_error=True)
+        executed = float((data or {}).get("executedQty") or 0.0)
+        cumm = float((data or {}).get("cummulativeQuoteQty") or 0.0)
+        avg_px = (cumm / executed) if (executed > 0 and cumm > 0) else float((data or {}).get("price") or 0.0)
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side=str((data or {}).get("side") or "").upper(),
+            order_type=str((data or {}).get("type") or "LIMIT").upper(),
+            status=str((data or {}).get("status") or "AMBIGUOUS").upper(),
+            outcome="ACCEPTED",
+            order_id=str((data or {}).get("orderId") or order_id),
+            client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
+            filled_qty=executed,
+            avg_fill_price=avg_px,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def cancel_order(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        params: Dict[str, Any] = {"symbol": self._symbol(pr)}
+        if order_id:
+            params["orderId"] = order_id
+        elif client_order_id:
+            params["origClientOrderId"] = client_order_id[:36]
+        data = self._signed_request("DELETE", "/api/v3/order", params, retry_on_error=False)
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side=str((data or {}).get("side") or "").upper(),
+            order_type=str((data or {}).get("type") or "LIMIT").upper(),
+            status=str((data or {}).get("status") or "CANCELED").upper(),
+            outcome="ACCEPTED",
+            order_id=str((data or {}).get("orderId") or order_id),
+            client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+
+class HtxAdapter(ExchangeAdapter):
+    exchange_name = "HTX"
+    HOST = "api.huobi.pro"
+    BASE_URL = "https://api.huobi.pro"
+
+    def __init__(
+        self,
+        http_client: Optional[ExchangeHttpClient] = None,
+        api_key: Optional[str] = None,
+        api_secret: Optional[str] = None,
+        account_id: Optional[str] = None,
+    ) -> None:
+        super().__init__(http_client=http_client, api_key=api_key, api_secret=api_secret)
+        self._account_id = (os.environ.get("HTX_ACCOUNT_ID", "") if account_id is None else account_id).strip()
+
+    @staticmethod
+    def _symbol(pair: str) -> str:
+        return pair.strip().lower().replace("/", "")
+
+    def _signed_request(
+        self,
+        method: str,
+        path: str,
+        query_params: Optional[Dict[str, str]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        *,
+        retry_on_error: bool,
+    ) -> Any:
+        self._require_credentials()
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        auth_params = {
+            "AccessKeyId": self._api_key,
+            "SignatureMethod": "HmacSHA256",
+            "SignatureVersion": "2",
+            "Timestamp": ts,
+        }
+        if query_params:
+            auth_params.update(query_params)
+        sorted_qs = urllib_parse.urlencode(sorted(auth_params.items()))
+        payload = f"{method.upper()}\n{self.HOST}\n{path}\n{sorted_qs}"
+        digest = hmac.new(self._api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+        sig = base64.b64encode(digest).decode("utf-8")
+        url = f"{self.BASE_URL}{path}?{sorted_qs}&Signature={urllib_parse.quote(sig, safe='')}"
+        body_bytes = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+        headers = {"Content-Type": "application/json"} if body_bytes is not None else {}
+        data = self.http.request_json(
+            method,
+            url,
+            headers=headers,
+            body=body_bytes,
+            retry_on_error=retry_on_error,
+            extra_secrets=self._secrets(),
+        )
+        if isinstance(data, dict) and data.get("status") == "error":
+            err_msg = redact_secrets(str(data.get("err-msg") or data.get("err-code") or "HTX API error"), self._secrets())
+            raise ExchangeAdapterError(f"HTX {path} gagal: {err_msg}", ambiguous=False)
+        return (data or {}).get("data")
+
+    def _resolve_spot_account_id(self) -> str:
+        if self._account_id:
+            return self._account_id
+        accounts = self._signed_request("GET", "/v1/account/accounts", retry_on_error=True) or []
+        for acc in accounts:
+            if str(acc.get("type") or "").lower() == "spot" and str(acc.get("state") or "").lower() == "working":
+                self._account_id = str(acc["id"])
+                return self._account_id
+        raise ExchangeAdapterError("Akun Spot HTX aktif tidak ditemukan.")
+
+    def fetch_ticker(self, pair: str) -> TickerQuote:
+        sym = self._symbol(pair)
+        data = self.http.request_json("GET", f"{self.BASE_URL}/market/detail/merged?symbol={sym}", retry_on_error=True)
+        tick = (data or {}).get("tick") or {}
+        last = float(tick.get("close") or 0.0)
+        bid = float((tick.get("bid") or [last])[0])
+        ask = float((tick.get("ask") or [last])[0])
+        return TickerQuote(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            last=last,
+            bid=bid,
+            ask=ask,
+            timestamp_ms=int((data or {}).get("ts") or time.time() * 1000),
+        )
+
+    def fetch_orderbook(self, pair: str, depth: int = 5) -> OrderBookSnapshot:
+        sym = self._symbol(pair)
+        data = self.http.request_json("GET", f"{self.BASE_URL}/market/depth?symbol={sym}&type=step0", retry_on_error=True)
+        tick = (data or {}).get("tick") or {}
+        bids = [(float(p), float(q)) for p, q in (tick.get("bids") or [])[:depth]]
+        asks = [(float(p), float(q)) for p, q in (tick.get("asks") or [])[:depth]]
+        return OrderBookSnapshot(
+            exchange=self.exchange_name,
+            pair=pair.upper(),
+            bids=bids,
+            asks=asks,
+            timestamp_ms=int((data or {}).get("ts") or time.time() * 1000),
+        )
+
+    def fetch_balances(self) -> Dict[str, float]:
+        acc_id = self._resolve_spot_account_id()
+        data = self._signed_request("GET", f"/v1/account/accounts/{acc_id}/balance", retry_on_error=True) or {}
+        out: Dict[str, float] = {}
+        for row in data.get("list") or []:
+            if str(row.get("type") or "").lower() == "trade":
+                bal = float(row.get("balance") or 0.0)
+                if bal > 0.0:
+                    out[str(row.get("currency") or "").upper()] = bal
+        return out
+
+    def place_spot_order(
+        self,
+        pair: str,
+        side: str,
+        order_type: str,
+        quantity: float,
+        price: Optional[float],
+        client_order_id: str,
+        post_only: bool = False,
+    ) -> OrderExecutionResult:
+        pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        acc_id = self._resolve_spot_account_id()
+        htx_type = f"{sd.lower()}-{'limit-maker' if (ot == 'LIMIT' and post_only) else ot.lower()}"
+        body: Dict[str, Any] = {
+            "account-id": acc_id,
+            "symbol": self._symbol(pr),
+            "type": htx_type,
+            "amount": f"{quantity:.8f}".rstrip("0").rstrip("."),
+            "client-order-id": client_order_id[:64],
+            "source": "spot-api",
+        }
+        if ot == "LIMIT":
+            if price is None or price <= 0:
+                raise ValueError("Harga LIMIT wajib > 0.")
+            body["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
+        try:
+            order_id = str(
+                self._signed_request("POST", "/v1/order/orders/place", json_body=body, retry_on_error=False) or ""
+            )
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=ot,
+                status="NEW",
+                outcome="ACCEPTED",
+                order_id=order_id,
+                client_order_id=client_order_id,
+                avg_fill_price=float(price or 0.0),
+                timestamp_ms=int(time.time() * 1000),
+            )
+        except ExchangeAdapterError as exc:
+            msg_l = str(exc).lower()
+            if post_only and ("maker" in msg_l or "post" in msg_l):
+                return OrderExecutionResult(
+                    exchange=self.exchange_name,
+                    pair=pr,
+                    side=sd,
+                    order_type=ot,
+                    status="REJECTED",
+                    outcome="POST_ONLY_REJECTED",
+                    client_order_id=client_order_id,
+                    message=str(exc),
+                    timestamp_ms=int(time.time() * 1000),
+                )
+            return OrderExecutionResult(
+                exchange=self.exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=ot,
+                status="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                outcome="AMBIGUOUS" if exc.ambiguous else "REJECTED",
+                client_order_id=client_order_id,
+                message=str(exc),
+                timestamp_ms=int(time.time() * 1000),
+            )
+
+    def get_order_status(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        if client_order_id:
+            data = self._signed_request(
+                "GET",
+                "/v1/order/orders/getClientOrder",
+                query_params={"clientOrderId": client_order_id[:64]},
+                retry_on_error=True,
+            ) or {}
+        elif order_id:
+            data = self._signed_request("GET", f"/v1/order/orders/{order_id}", retry_on_error=True) or {}
+        else:
+            raise ValueError("order_id atau client_order_id wajib diisi.")
+        state_l = str(data.get("state") or "").lower()
+        status_map = {
+            "submitted": "NEW",
+            "partial-filled": "PARTIALLY_FILLED",
+            "filled": "FILLED",
+            "canceled": "CANCELED",
+            "partial-canceled": "CANCELED",
+        }
+        filled = float(data.get("field-amount") or 0.0)
+        cash = float(data.get("field-cash-amount") or 0.0)
+        avg_px = (cash / filled) if (filled > 0 and cash > 0) else float(data.get("price") or 0.0)
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side=str(data.get("type") or "").split("-")[0].upper(),
+            order_type="LIMIT",
+            status=status_map.get(state_l, "AMBIGUOUS"),
+            outcome="ACCEPTED",
+            order_id=str(data.get("id") or order_id),
+            client_order_id=str(data.get("client-order-id") or client_order_id),
+            filled_qty=filled,
+            avg_fill_price=avg_px,
+            fee_quote=float(data.get("field-fees") or 0.0),
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+    def cancel_order(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
+        pr = pair.strip().upper()
+        if not order_id and client_order_id:
+            existing = self.get_order_status(pr, client_order_id=client_order_id)
+            order_id = existing.order_id
+        if not order_id:
+            raise ValueError("order_id wajib diisi untuk cancel HTX.")
+        self._signed_request("POST", f"/v1/order/orders/{order_id}/submitcancel", retry_on_error=False)
+        return OrderExecutionResult(
+            exchange=self.exchange_name,
+            pair=pr,
+            side="",
+            order_type="LIMIT",
+            status="CANCELED",
+            outcome="ACCEPTED",
+            order_id=order_id,
+            client_order_id=client_order_id,
+            timestamp_ms=int(time.time() * 1000),
+        )
+
+
+def build_exchange_adapters(
+    transport: Optional[HttpTransport] = None,
+) -> Dict[str, ExchangeAdapter]:
+    return {
+        "INDODAX": IndodaxAdapter(http_client=ExchangeHttpClient("INDODAX", transport=transport)),
+        "BINANCE": BinanceAdapter(http_client=ExchangeHttpClient("BINANCE", transport=transport)),
+        "HTX": HtxAdapter(http_client=ExchangeHttpClient("HTX", transport=transport)),
+    }
+
+
+def resolve_vps_runtime_mode(
+    execution_mode: str,
+    target_exchange: str,
+    adapters: Dict[str, ExchangeAdapter],
+) -> Tuple[str, str]:
+    """
+    Returns honest VPS operational mode & human-readable reason:
+    - "paper_full": Full 24/7 paper execution cycle active.
+    - "live_full": ENABLE_LIVE_VPS_EXECUTION=true AND target exchange credentials configured.
+    - "live_blocked_no_credentials": Live requested but env flag off or exchange API credentials missing.
+    """
+    mode = str(execution_mode or "paper").strip().lower()
+    if mode != "live_spot":
+        return "paper_full", "Eksekusi penuh Paper 24/7 aktif di VPS."
+    ex = str(target_exchange or "INDODAX").strip().upper()
+    if not is_live_vps_execution_enabled():
+        return (
+            "live_blocked_no_credentials",
+            f"Mode live VPS diblokir (fail-closed): set {ENV_ENABLE_LIVE_VPS}=true di environment VPS untuk mengaktifkan order live {ex}.",
+        )
+    adapter = adapters.get(ex)
+    if adapter is None or not adapter.is_configured():
+        key_var, secret_var = _EXCHANGE_CREDENTIAL_ENV.get(ex, ("API_KEY", "API_SECRET"))
+        return (
+            "live_blocked_no_credentials",
+            f"Mode live VPS diblokir (fail-closed): kredensial {ex} ({key_var}/{secret_var}) belum dikonfigurasi di VPS.",
+        )
+    return "live_full", f"Eksekusi penuh Live Spot VPS aktif untuk {ex} (Maker-First Gate={MAKER_FIRST_LIVE_GATE_ENABLED})."

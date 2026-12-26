@@ -58,6 +58,15 @@ from backend.api.telemetry_schema import (
     build_position_telemetry,
     build_structural_4h_telemetry,
 )
+from backend.engine.exchange_adapters import (
+    ExchangeAdapter,
+    ExchangeAdapterError,
+    MAKER_FIRST_LIVE_GATE_ENABLED,
+    OrderExecutionResult,
+    build_exchange_adapters,
+    redact_secrets,
+    resolve_vps_runtime_mode,
+)
 
 try:
     from fastapi import FastAPI, Header, HTTPException, Request
@@ -1423,6 +1432,29 @@ class VpsStateStore:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending_exchange_orders (
+                    client_order_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL,
+                    exchange TEXT NOT NULL,
+                    pair TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    order_type TEXT NOT NULL,
+                    tranche_number INTEGER NOT NULL,
+                    price REAL NOT NULL,
+                    quantity REAL NOT NULL,
+                    allocated_capital_quote REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL,
+                    exchange_order_id TEXT NOT NULL DEFAULT '',
+                    execution_mode TEXT NOT NULL DEFAULT 'live_spot',
+                    reason TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                )
+                """
+            )
 
     @staticmethod
     def _serialize_cycle(cycle: TrancheRecoveryCycle) -> str:
@@ -1589,6 +1621,84 @@ class VpsStateStore:
             (self.MAX_SIM_EXECUTION_LOGS,),
         )
 
+    def _upsert_pending_order_cur(self, order: Dict[str, Any], now_ms: int) -> None:
+        clean_payload = _sanitize_json_tree(order.get("payload") or {})
+        self._conn.execute(
+            """
+            INSERT INTO pending_exchange_orders (
+                client_order_id, cycle_id, exchange, pair, side, order_type, tranche_number,
+                price, quantity, allocated_capital_quote, status, exchange_order_id,
+                execution_mode, reason, payload_json, created_at_ms, updated_at_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_order_id) DO UPDATE SET
+                status = excluded.status,
+                exchange_order_id = CASE
+                    WHEN excluded.exchange_order_id != '' THEN excluded.exchange_order_id
+                    ELSE pending_exchange_orders.exchange_order_id
+                END,
+                price = excluded.price,
+                quantity = excluded.quantity,
+                reason = excluded.reason,
+                payload_json = excluded.payload_json,
+                updated_at_ms = excluded.updated_at_ms
+            """,
+            (
+                str(order["client_order_id"]),
+                str(order.get("cycle_id") or ""),
+                str(order.get("exchange") or "").upper(),
+                str(order.get("pair") or "").upper(),
+                str(order.get("side") or "BUY").upper(),
+                str(order.get("order_type") or "MARKET").upper(),
+                int(order.get("tranche_number") or 1),
+                float(order.get("price") or 0.0),
+                float(order.get("quantity") or 0.0),
+                float(order.get("allocated_capital_quote") or 0.0),
+                str(order.get("status") or "NEW").upper(),
+                str(order.get("exchange_order_id") or ""),
+                _normalize_execution_mode(order.get("execution_mode")),
+                redact_secrets(str(order.get("reason") or "")),
+                json.dumps(clean_payload),
+                int(order.get("created_at_ms") or now_ms),
+                now_ms,
+            ),
+        )
+
+    def _delete_pending_order_cur(self, client_order_id: str) -> None:
+        self._conn.execute(
+            "DELETE FROM pending_exchange_orders WHERE client_order_id = ?",
+            (str(client_order_id),),
+        )
+
+    def upsert_pending_order(self, order: Dict[str, Any]) -> None:
+        now_ms = int(time.time() * 1000)
+        with self._lock, self._conn:
+            self._upsert_pending_order_cur(order, now_ms)
+
+    def delete_pending_order(self, client_order_id: str) -> None:
+        with self._lock, self._conn:
+            self._delete_pending_order_cur(client_order_id)
+
+    def list_pending_orders(self, execution_mode: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            if execution_mode:
+                rows = self._conn.execute(
+                    "SELECT * FROM pending_exchange_orders WHERE execution_mode = ? ORDER BY created_at_ms ASC",
+                    (_normalize_execution_mode(execution_mode),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM pending_exchange_orders ORDER BY created_at_ms ASC"
+                ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["payload"] = json.loads(item.pop("payload_json", "{}") or "{}")
+                except Exception:  # noqa: BLE001
+                    item["payload"] = {}
+                out.append(item)
+            return out
+
     def commit_atomic(
         self,
         *,
@@ -1598,6 +1708,8 @@ class VpsStateStore:
         meta_items: Optional[Dict[str, Any]] = None,
         closed_trade: Optional[Dict[str, Any]] = None,
         execution_log: Optional[Dict[str, Any]] = None,
+        upsert_pending: Optional[Dict[str, Any]] = None,
+        delete_pending_id: Optional[str] = None,
     ) -> None:
         now_ms = int(time.time() * 1000)
         with self._lock, self._conn:
@@ -1606,6 +1718,10 @@ class VpsStateStore:
                 self._insert_idempotency_cur(idk, cid, ex, pr, side, tnum, execution_mode, now_ms)
             if cycle is not None:
                 self._upsert_cycle_cur(cycle, execution_mode, now_ms)
+            if upsert_pending is not None:
+                self._upsert_pending_order_cur(upsert_pending, now_ms)
+            if delete_pending_id is not None:
+                self._delete_pending_order_cur(delete_pending_id)
             if meta_items:
                 for k, v in meta_items.items():
                     self._upsert_meta_cur(k, v, now_ms)
@@ -1709,6 +1825,7 @@ class VpsStateStore:
     def _clear_simulation_records_cur(self) -> None:
         self._conn.execute("DELETE FROM recovery_cycles WHERE execution_mode != 'live_spot'")
         self._conn.execute("DELETE FROM idempotent_orders WHERE execution_mode != 'live_spot'")
+        self._conn.execute("DELETE FROM pending_exchange_orders WHERE execution_mode != 'live_spot'")
         self._conn.execute(
             "DELETE FROM closed_trades WHERE COALESCE(json_extract(payload_json, '$.is_live_order'), 0) = 0"
         )
@@ -1747,9 +1864,16 @@ class VpsBotRuntime:
     with SQLite WAL persistence, Safe_Max_Pairs governor, and Android /api/state parity.
     """
 
-    def __init__(self, db_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        adapters: Optional[Dict[str, ExchangeAdapter]] = None,
+    ) -> None:
         self._lock = threading.RLock()
         self._store = VpsStateStore(db_path=db_path)
+        self._adapters: Dict[str, ExchangeAdapter] = (
+            dict(adapters) if adapters is not None else build_exchange_adapters()
+        )
         self.started_at = time.time()
         self.bot_running = False
         self.execution_mode = "paper"
@@ -1778,6 +1902,7 @@ class VpsBotRuntime:
         self.config: Dict[str, Any] = default_bot_config_for_exchange("INDODAX")
         self.cycles: Dict[str, TrancheRecoveryCycle] = {}
         self.cycle_modes: Dict[str, str] = {}
+        self.pending_exchange_orders: Dict[str, Dict[str, Any]] = {}
         self.closed_trades: List[Dict[str, Any]] = []
         self.execution_logs: List[Dict[str, Any]] = []
         self.pending_fvg_orders: List[Dict[str, Any]] = []
@@ -1820,8 +1945,23 @@ class VpsBotRuntime:
                 self.pending_fvg_orders = [o for o in meta["pending_fvg_orders"] if isinstance(o, dict)]
 
             self.cycles, self.cycle_modes = self._store.load_cycles(include_closed=False)
+            self.pending_exchange_orders = {
+                str(o["client_order_id"]): o for o in self._store.list_pending_orders()
+            }
             self.closed_trades = self._store.load_closed_trades(limit=100)
             self.execution_logs = self._store.load_execution_logs(limit=100)
+
+    def resolve_runtime_mode(self) -> Tuple[str, str]:
+        with self._lock:
+            target_ex = str(self.config.get("target_exchange") or "INDODAX").upper()
+            return resolve_vps_runtime_mode(self.execution_mode, target_ex, self._adapters)
+
+    def exchange_connection_status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                ex: adapter.credentials_status()
+                for ex, adapter in self._adapters.items()
+            }
 
     def _meta_snapshot_dict(self) -> Dict[str, Any]:
         meta: Dict[str, Any] = {
@@ -1919,6 +2059,8 @@ class VpsBotRuntime:
         market_regime: Optional[str] = None,
         structural_4h_classification: Optional[str] = None,
         has_15m_60m_bullish_reversal: bool = False,
+        delete_pending_id: Optional[str] = None,
+        skip_wallet_check: bool = False,
     ) -> Tuple[Optional[TrancheRecoveryCycle], str]:
         """
         [FIX: AUDIT-4] Opens Tranche 1 atomically in SQLite with Safe_Max_Pairs & cooldown governor,
@@ -1930,8 +2072,12 @@ class VpsBotRuntime:
         idem_key = idempotency_key or f"{cycle_id}:T1"
         with self._lock:
             if cycle_id in self.cycles and not self.cycles[cycle_id].closed:
+                if delete_pending_id:
+                    self._remove_pending_order_locked(delete_pending_id)
                 return self.cycles[cycle_id], "IDEMPOTENT_EXISTING_CYCLE"
             if self._store.has_idempotency_key(idem_key):
+                if delete_pending_id:
+                    self._remove_pending_order_locked(delete_pending_id)
                 existing = next(
                     (c for c in self.cycles.values() if not c.closed and c.exchange == ex and c.pair == pr),
                     None,
@@ -1982,7 +2128,7 @@ class VpsBotRuntime:
             wallet_key = "idr_available" if cycle.quote_currency == "IDR" else "usdt_available"
             fee_key = "total_fees_taxes_idr" if cycle.quote_currency == "IDR" else "total_fees_taxes_usdt"
             wallet_bal_d = _d(self.wallets.get(wallet_key, 0.0))
-            if wallet_bal_d < t1.gross_capital_quote:
+            if not skip_wallet_check and wallet_bal_d < t1.gross_capital_quote:
                 return None, f"Saldo {cycle.quote_currency} tidak cukup untuk Tranche 1."
 
             cycle_mode = _normalize_execution_mode(self.execution_mode)
@@ -1992,12 +2138,15 @@ class VpsBotRuntime:
             prev_fee = float(_d(target_stats.get(fee_key, 0.0)))
             prev_cycle = self.cycles.get(cycle.cycle_id)
             prev_cycle_mode = self.cycle_modes.get(cycle.cycle_id)
-            self.wallets[wallet_key] = float(wallet_bal_d - t1.gross_capital_quote)
+            prev_pending = self.pending_exchange_orders.get(delete_pending_id) if delete_pending_id else None
+            self.wallets[wallet_key] = float(max(_d("0"), wallet_bal_d - t1.gross_capital_quote))
             target_stats[fee_key] = float(
                 _d(target_stats.get(fee_key, 0.0)) + t1.entry_fee_quote + t1.entry_tax_quote
             )
             self.cycles[cycle.cycle_id] = cycle
             self.cycle_modes[cycle.cycle_id] = cycle_mode
+            if delete_pending_id:
+                self.pending_exchange_orders.pop(delete_pending_id, None)
             log_entry = self._build_log_entry(
                 ex,
                 pr,
@@ -2017,6 +2166,7 @@ class VpsBotRuntime:
                     idempotency=(idem_key, cycle.cycle_id, ex, pr, "BUY", 1),
                     meta_items=self._meta_snapshot_dict(),
                     execution_log=log_entry,
+                    delete_pending_id=delete_pending_id,
                 )
             except BaseException:
                 # SQLite rolled back: restore the in-memory view to match disk.
@@ -2030,6 +2180,8 @@ class VpsBotRuntime:
                     self.cycle_modes.pop(cycle.cycle_id, None)
                 else:
                     self.cycle_modes[cycle.cycle_id] = prev_cycle_mode
+                if delete_pending_id and prev_pending is not None:
+                    self.pending_exchange_orders[delete_pending_id] = prev_pending
                 self.execution_logs = [l for l in self.execution_logs if l is not log_entry]
                 raise
             return cycle, "OK"
@@ -2041,6 +2193,8 @@ class VpsBotRuntime:
         reason: str = "Smart Recovery Safety Order",
         now_ms: Optional[int] = None,
         idempotency_key: Optional[str] = None,
+        delete_pending_id: Optional[str] = None,
+        skip_wallet_check: bool = False,
     ) -> Tuple[Optional[TrancheFill], str]:
         with self._lock:
             cycle = self.cycles.get(cycle_id)
@@ -2049,6 +2203,8 @@ class VpsBotRuntime:
             next_num = cycle.active_tranches + 1
             idem_key = idempotency_key or f"{cycle_id}:T{next_num}"
             if self._store.has_idempotency_key(idem_key) or cycle.has_tranche_or_order(next_num, idem_key):
+                if delete_pending_id:
+                    self._remove_pending_order_locked(delete_pending_id)
                 existing = next((t for t in cycle.tranches if t.tranche_number == next_num), None)
                 return existing, "IDEMPOTENT_SAFETY_ORDER_ALREADY_EXECUTED"
 
@@ -2064,12 +2220,12 @@ class VpsBotRuntime:
             wallet_key = "idr_available" if staged_cycle.quote_currency == "IDR" else "usdt_available"
             fee_key = "total_fees_taxes_idr" if staged_cycle.quote_currency == "IDR" else "total_fees_taxes_usdt"
             wallet_bal_d = _d(self.wallets.get(wallet_key, 0.0))
-            if wallet_bal_d < fill.gross_capital_quote:
+            if not skip_wallet_check and wallet_bal_d < fill.gross_capital_quote:
                 return None, f"Saldo {staged_cycle.quote_currency} tidak cukup untuk Safety Order Tranche {fill.tranche_number}/4."
 
             cycle_mode = self.cycle_modes.get(cycle_id, self.execution_mode)
             target_stats = self._active_stats_dict(cycle_mode)
-            new_wallet_bal = float(wallet_bal_d - fill.gross_capital_quote)
+            new_wallet_bal = float(max(_d("0"), wallet_bal_d - fill.gross_capital_quote))
             new_fee_total = float(
                 _d(target_stats.get(fee_key, 0.0)) + fill.entry_fee_quote + fill.entry_tax_quote
             )
@@ -2096,10 +2252,13 @@ class VpsBotRuntime:
                 idempotency=(idem_key, staged_cycle.cycle_id, staged_cycle.exchange, staged_cycle.pair, "BUY", next_num),
                 meta_items=next_meta,
                 execution_log=log_entry,
+                delete_pending_id=delete_pending_id,
             )
             cycle.__dict__.update(staged_cycle.__dict__)
             self.wallets[wallet_key] = new_wallet_bal
             target_stats[fee_key] = new_fee_total
+            if delete_pending_id:
+                self.pending_exchange_orders.pop(delete_pending_id, None)
             self.execution_logs = ([log_entry] + self.execution_logs)[:60]
             return fill, "OK"
 
@@ -2112,26 +2271,110 @@ class VpsBotRuntime:
     ) -> SellGateDecision:
         """
         [K4] Public backend close-position entry point.
-        Explicitly refuses `live_spot` cycles until a real exchange adapter exists
-        and never trusts client-supplied `best_bid_price` for live funds.
+        Explicitly refuses `live_spot` cycles unless ENABLE_LIVE_VPS_EXECUTION=true and
+        exchange credentials are configured; in live_full mode, verifies authoritative ticker
+        and dispatches a Spot SELL order outside the lock after NO_LOSS_SELL passes.
         """
         with self._lock:
             cycle = self.cycles.get(cycle_id)
             if cycle is None:
                 raise KeyError(f"Cycle {cycle_id} not found")
             cycle_mode = self.cycle_modes.get(cycle_id, self.execution_mode)
-            if cycle_mode == "live_spot":
-                raise LiveSpotCloseForbidden(
-                    "Penutupan posisi live_spot di backend ditolak: adaptor bursa live belum tersedia. "
-                    "Gunakan aplikasi Android lokal untuk menutup posisi live."
+            if cycle_mode != "live_spot":
+                return self.process_tick_or_attempt_sell_atomic(
+                    cycle_id=cycle_id,
+                    best_bid_price=best_bid_price,
+                    force_exit_requested=True,
+                    trigger_reason=trigger_reason,
+                    now_ms=now_ms,
                 )
-        return self.process_tick_or_attempt_sell_atomic(
-            cycle_id=cycle_id,
-            best_bid_price=best_bid_price,
-            force_exit_requested=True,
-            trigger_reason=trigger_reason,
-            now_ms=now_ms,
+            vps_mode, vps_reason = resolve_vps_runtime_mode("live_spot", cycle.exchange, self._adapters)
+            if vps_mode != "live_full":
+                raise LiveSpotCloseForbidden(
+                    f"Penutupan posisi live_spot di backend ditolak: {vps_reason}"
+                )
+            adapter = self._adapters.get(cycle.exchange.upper())
+            if adapter is None:
+                raise LiveSpotCloseForbidden(f"Adaptor bursa {cycle.exchange} tidak tersedia.")
+            staged_check = copy.deepcopy(cycle)
+            pair_name = cycle.pair
+            sell_cid = f"{cycle_id}:SELL:{cycle.active_tranches}"
+
+        # Live Spot close: fetch authoritative bid outside lock, enforce NO_LOSS_SELL, dispatch order outside lock.
+        eff_bid = float(best_bid_price)
+        try:
+            ticker = adapter.fetch_ticker(pair_name)
+            if ticker.bid > 0:
+                eff_bid = ticker.bid
+            elif ticker.last > 0:
+                eff_bid = ticker.last
+        except ExchangeAdapterError as exc:
+            raise LiveSpotCloseForbidden(f"Gagal verifikasi harga bid live {pair_name}: {redact_secrets(str(exc))}") from exc
+
+        pre_gate = _PROFIT_GUARD.evaluate_sell_gate(staged_check, eff_bid, trigger_reason=trigger_reason)
+        if not pre_gate.allowed:
+            self._update_cycle_monitoring_atomic(cycle_id, eff_bid, eff_bid, pre_gate)
+            return pre_gate
+
+        with self._lock:
+            if self._store.has_idempotency_key(sell_cid) or sell_cid in self.pending_exchange_orders:
+                return pre_gate
+            prec = _PROFIT_GUARD.precision_spec_for(staged_check.exchange, staged_check.pair)
+            sell_qty = float(prec.quantize_qty_down(staged_check.total_coin_qty_dec))
+        if sell_qty <= 0.0:
+            return pre_gate
+
+        res = adapter.place_spot_order(
+            pair=pair_name,
+            side="SELL",
+            order_type="MARKET",
+            quantity=sell_qty,
+            price=None,
+            client_order_id=sell_cid,
+            post_only=False,
         )
+        if res.status == "FILLED":
+            fill_px = res.avg_fill_price if res.avg_fill_price > 0 else eff_bid
+            return self.process_tick_or_attempt_sell_atomic(
+                cycle_id=cycle_id,
+                best_bid_price=fill_px,
+                force_exit_requested=True,
+                trigger_reason=trigger_reason,
+                now_ms=now_ms,
+                idempotency=(sell_cid, cycle_id, staged_check.exchange, pair_name, "SELL", staged_check.active_tranches),
+            )
+        if res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
+            self._record_pending_order_atomic(
+                {
+                    "client_order_id": sell_cid,
+                    "cycle_id": cycle_id,
+                    "exchange": staged_check.exchange,
+                    "pair": pair_name,
+                    "side": "SELL",
+                    "order_type": res.order_type,
+                    "tranche_number": staged_check.active_tranches,
+                    "price": eff_bid,
+                    "quantity": sell_qty,
+                    "allocated_capital_quote": 0.0,
+                    "status": res.status,
+                    "exchange_order_id": res.order_id,
+                    "execution_mode": "live_spot",
+                    "reason": trigger_reason,
+                    "payload": {"trigger_reason": trigger_reason},
+                    "created_at_ms": int(now_ms if now_ms is not None else time.time() * 1000),
+                }
+            )
+        else:
+            with self._lock:
+                self._record_log(
+                    staged_check.exchange,
+                    pair_name,
+                    "LIVE_SELL_REJECTED",
+                    redact_secrets(res.message or res.outcome),
+                    eff_bid,
+                    "WARNING",
+                )
+        return pre_gate
 
     def process_tick_or_attempt_sell_atomic(
         self,
@@ -2140,6 +2383,8 @@ class VpsBotRuntime:
         force_exit_requested: bool = False,
         trigger_reason: str = "PROFIT_FLOOR_EXIT",
         now_ms: Optional[int] = None,
+        idempotency: Optional[Tuple[str, str, str, str, str, int]] = None,
+        delete_pending_id: Optional[str] = None,
     ) -> SellGateDecision:
         """[FIX: AUDIT-2 / AUDIT-4 / T4] Evaluates tick or forced exit on a staged copy and commits before publishing."""
         with self._lock:
@@ -2257,12 +2502,15 @@ class VpsBotRuntime:
             next_meta["live_stats"] = next_live_stats
             next_meta["cooldown_until_ms"] = next_cooldown
 
+            prev_pending = self.pending_exchange_orders.get(delete_pending_id) if delete_pending_id else None
             self._store.commit_atomic(
                 cycle=staged_cycle,
                 execution_mode=cycle_mode,
+                idempotency=idempotency,
                 meta_items=next_meta,
                 closed_trade=closed_record,
                 execution_log=log_entry,
+                delete_pending_id=delete_pending_id,
             )
 
             # Publish staged state to memory only after durable commit succeeded.
@@ -2273,6 +2521,8 @@ class VpsBotRuntime:
             self.cooldown_until_ms = next_cooldown
             self.closed_trades = next_closed_trades
             self.execution_logs = next_execution_logs
+            if delete_pending_id:
+                self.pending_exchange_orders.pop(delete_pending_id, None)
             return decision
 
     def record_heartbeat_error(self, exc: BaseException) -> None:
@@ -2281,25 +2531,688 @@ class VpsBotRuntime:
             self.last_heartbeat_error = f"{type(exc).__name__}: {exc}"
         logging.getLogger(__name__).error("VPS heartbeat tick failed: %s", exc, exc_info=True)
 
-    def run_background_tick(self) -> None:
-        """Periodic heartbeat tick executed by FastAPI lifespan while bot_running is True."""
+    def _remove_pending_order_locked(self, client_order_id: str, log_entry: Optional[Dict[str, Any]] = None) -> None:
+        self._store.commit_atomic(
+            execution_log=log_entry,
+            delete_pending_id=client_order_id,
+        )
+        self.pending_exchange_orders.pop(client_order_id, None)
+        if log_entry is not None:
+            self.execution_logs = ([log_entry] + self.execution_logs)[:60]
+
+    def _record_pending_order_atomic(self, order: Dict[str, Any], log_entry: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
+            clean = dict(order)
+            clean["reason"] = redact_secrets(str(clean.get("reason") or ""))
+            self._store.commit_atomic(
+                execution_mode=_normalize_execution_mode(clean.get("execution_mode") or self.execution_mode),
+                execution_log=log_entry,
+                upsert_pending=clean,
+            )
+            self.pending_exchange_orders[str(clean["client_order_id"])] = clean
+            if log_entry is not None:
+                self.execution_logs = ([log_entry] + self.execution_logs)[:60]
+
+    def _update_cycle_monitoring_atomic(
+        self,
+        cycle_id: str,
+        current_price: float,
+        best_bid_price: float,
+        decision: Optional[SellGateDecision] = None,
+    ) -> None:
+        with self._lock:
+            cycle = self.cycles.get(cycle_id)
+            if cycle is None or cycle.closed:
+                return
+            cycle_mode = self.cycle_modes.get(cycle_id, self.execution_mode)
+            staged = copy.deepcopy(cycle)
+            if current_price > 0:
+                staged.current_price = float(current_price)
+            if best_bid_price > 0:
+                staged.best_bid_price = float(best_bid_price)
+            if decision is not None:
+                staged.profit_floor_locked = bool(decision.profit_floor_locked)
+                staged.peak_price_since_bep = float(decision.peak_price_since_bep)
+                staged.recovery_mode = bool(decision.transitioned_to_recovery)
+                staged.last_sell_gate_status = decision.status.value
+                staged.last_sell_block_reason = "" if decision.allowed else decision.reason
+            self._store.commit_atomic(cycle=staged, execution_mode=cycle_mode)
+            cycle.__dict__.update(staged.__dict__)
+
+    def _has_pending_order(self, exchange: str, pair: str, side: str) -> bool:
+        ex_u = exchange.upper()
+        pr_u = pair.upper()
+        sd_u = side.upper()
+        return any(
+            str(o.get("exchange") or "").upper() == ex_u
+            and str(o.get("pair") or "").upper() == pr_u
+            and str(o.get("side") or "").upper() == sd_u
+            for o in self.pending_exchange_orders.values()
+        )
+
+    def _compute_daily_loss_breached(self, exchange: str, quote: str, now_ms: int) -> Tuple[bool, str]:
+        max_daily_pct = float(self.config.get("max_daily_loss_percent") or 0.0)
+        if max_daily_pct <= 0.0:
+            return False, ""
+        day_start_sec = (now_ms // 1000) - ((now_ms // 1000) % 86400)
+        day_start_ms = day_start_sec * 1000
+        q_u = quote.upper()
+        is_live = _normalize_execution_mode(self.execution_mode) == "live_spot"
+        day_pnl = sum(
+            float(t.get("net_pnl_value") or 0.0)
+            for t in self.closed_trades
+            if int(t.get("closed_at_millis") or 0) >= day_start_ms
+            and str(t.get("quote_currency") or "").upper() == q_u
+            and bool(t.get("is_live_order")) == is_live
+        )
+        init_key = "idr_initial_capital" if q_u == "IDR" else "usdt_initial_capital"
+        avail_key = "idr_available" if q_u == "IDR" else "usdt_available"
+        base_cap = float(self.wallets.get(init_key) or 0.0) or float(self.wallets.get(avail_key) or 0.0)
+        if base_cap <= 0.0:
+            return False, ""
+        loss_pct = (-day_pnl / base_cap) * 100.0 if day_pnl < 0 else 0.0
+        if loss_pct >= max_daily_pct:
+            return True, f"Daily drawdown breaker aktif ({exchange} {q_u}: -{loss_pct:.2f}% >= batas {max_daily_pct:.2f}%)."
+        return False, ""
+
+    def _extract_signal_context_for_pair(
+        self,
+        exchange: str,
+        pair: str,
+        market_ctx: Dict[str, Any],
+        struct_4h_snap: Optional[Dict[str, Any]],
+        cur_price: float,
+    ) -> Dict[str, Any]:
+        pair_key = f"{exchange.upper()}|{pair.upper()}"
+        pair_map = market_ctx.get("pair_signals") if isinstance(market_ctx.get("pair_signals"), dict) else {}
+        sig = dict(pair_map.get(pair_key) or {})
+        eff_regime = sig.get("market_regime") or market_ctx.get("market_regime")
+        eff_4h = sig.get("structural_4h_classification") or (
+            struct_4h_snap.get("classification") if isinstance(struct_4h_snap, dict) else None
+        )
+        candles_raw = sig.get("candles") or market_ctx.get("candles")
+        if eff_regime is None and isinstance(candles_raw, list) and len(candles_raw) >= 20:
+            closes = [float(c.get("close") or 0.0) for c in candles_raw if float(c.get("close") or 0.0) > 0]
+            if len(closes) >= 20:
+                reg_enum, _ = classify_window_regime(closes, closes)
+                eff_regime = reg_enum.value
+
+        atr_4h_pct = float(
+            sig.get("atr_4h_pct")
+            or (struct_4h_snap.get("atr_4h_pct") if isinstance(struct_4h_snap, dict) else 0.0)
+            or 0.0
+        )
+        at_support = sig.get("at_verified_support_60m_or_4h")
+        if at_support is None:
+            at_support = market_ctx.get("at_verified_support_60m_or_4h")
+        rsi_div = sig.get("has_15m_rsi_bullish_divergence")
+        if rsi_div is None:
+            rsi_div = market_ctx.get("has_15m_rsi_bullish_divergence")
+        spring = sig.get("is_false_breakdown_spring")
+        if spring is None:
+            spring = market_ctx.get("is_false_breakdown_spring")
+
+        # Fallback technical derivation from synced candles if booleans were not explicitly overridden.
+        if (at_support is None or rsi_div is None) and isinstance(candles_raw, list) and len(candles_raw) >= 15:
+            closes = [float(c.get("close") or 0.0) for c in candles_raw if float(c.get("close") or 0.0) > 0]
+            lows = [float(c.get("low") or 0.0) for c in candles_raw if float(c.get("low") or 0.0) > 0]
+            if len(closes) >= 15 and cur_price > 0:
+                rsi_val = calculate_rsi_14(closes, 14)
+                sup_low = min(lows[-30:]) if lows else cur_price
+                if at_support is None:
+                    at_support = cur_price <= sup_low * 1.015
+                if rsi_div is None:
+                    rsi_div = rsi_val <= 36.0 and closes[-1] >= closes[-2]
+        if spring is None and isinstance(struct_4h_snap, dict):
+            spring = str(struct_4h_snap.get("classification") or "").upper() == "FALSE_BREAKDOWN_SPRING"
+
+        has_rev = bool(sig.get("has_15m_60m_bullish_reversal") or market_ctx.get("has_15m_60m_bullish_reversal", False))
+        no_trade = bool(sig.get("is_no_trade_zone") or market_ctx.get("is_no_trade_zone", False))
+        entry_ready_flag = sig.get("entry_signal_ready", market_ctx.get("entry_signal_ready"))
+        entry_ready = (not no_trade) and (bool(entry_ready_flag) if entry_ready_flag is not None else (eff_regime is not None))
+        return {
+            "market_regime": eff_regime,
+            "structural_4h_classification": eff_4h,
+            "has_15m_60m_bullish_reversal": has_rev,
+            "at_verified_support_60m_or_4h": bool(at_support) if at_support is not None else False,
+            "has_15m_rsi_bullish_divergence": bool(rsi_div) if rsi_div is not None else False,
+            "is_false_breakdown_spring": bool(spring) if spring is not None else False,
+            "atr_4h_pct": atr_4h_pct,
+            "entry_signal_ready": entry_ready,
+            "signal_bucket": sig.get("signal_bucket") or market_ctx.get("signal_bucket"),
+        }
+
+    def _reconcile_pending_orders_step(self, now_ms: int) -> None:
+        with self._lock:
+            pending_list = [copy.deepcopy(v) for v in self.pending_exchange_orders.values()]
+        for p_order in pending_list:
+            if _normalize_execution_mode(p_order.get("execution_mode")) != "live_spot":
+                continue
+            ex = str(p_order.get("exchange") or "").upper()
+            pr = str(p_order.get("pair") or "").upper()
+            cid_order = str(p_order.get("client_order_id") or "")
+            ex_oid = str(p_order.get("exchange_order_id") or "")
+            adapter = self._adapters.get(ex)
+            if adapter is None or not adapter.is_configured():
+                continue
+            try:
+                status_res = adapter.get_order_status(pr, order_id=ex_oid, client_order_id=cid_order)
+            except ExchangeAdapterError as exc:
+                with self._lock:
+                    self._record_log(ex, pr, "PENDING_RECONCILE_RETRY", redact_secrets(str(exc)), float(p_order.get("price") or 0.0), "WARNING")
+                continue
+
+            st = str(status_res.status or "").upper()
+            if st == "FILLED":
+                side = str(p_order.get("side") or "BUY").upper()
+                t_num = int(p_order.get("tranche_number") or 1)
+                cyc_id = str(p_order.get("cycle_id") or "")
+                fill_px = float(status_res.avg_fill_price or p_order.get("price") or 0.0)
+                if fill_px <= 0.0:
+                    continue
+                payload = p_order.get("payload") if isinstance(p_order.get("payload"), dict) else {}
+                if side == "BUY" and t_num == 1:
+                    self.open_cycle_tranche1_atomic(
+                        cycle_id=cyc_id,
+                        exchange=ex,
+                        pair=pr,
+                        total_allocated_pair_capital=float(p_order.get("allocated_capital_quote") or 0.0),
+                        fill_price=fill_px,
+                        indodax_fee_mode=str(self.config.get("indodax_fee_mode") or "STANDARD_PPN_PPH"),
+                        reason=str(p_order.get("reason") or "Live VPS Tranche 1 Reconciled"),
+                        now_ms=now_ms,
+                        idempotency_key=cid_order,
+                        market_regime=payload.get("market_regime"),
+                        structural_4h_classification=payload.get("structural_4h_classification"),
+                        has_15m_60m_bullish_reversal=bool(payload.get("has_15m_60m_bullish_reversal", False)),
+                        delete_pending_id=cid_order,
+                        skip_wallet_check=True,
+                    )
+                elif side == "BUY" and t_num >= 2:
+                    self.deploy_safety_order_atomic(
+                        cycle_id=cyc_id,
+                        fill_price=fill_px,
+                        reason=str(p_order.get("reason") or f"Live VPS Safety Order T{t_num} Reconciled"),
+                        now_ms=now_ms,
+                        idempotency_key=cid_order,
+                        delete_pending_id=cid_order,
+                        skip_wallet_check=True,
+                    )
+                elif side == "SELL":
+                    try:
+                        self.process_tick_or_attempt_sell_atomic(
+                            cycle_id=cyc_id,
+                            best_bid_price=fill_px,
+                            force_exit_requested=True,
+                            trigger_reason=str(payload.get("trigger_reason") or p_order.get("reason") or "LIVE_SELL_RECONCILED"),
+                            now_ms=now_ms,
+                            idempotency=(cid_order, cyc_id, ex, pr, "SELL", t_num),
+                            delete_pending_id=cid_order,
+                        )
+                    except KeyError:
+                        with self._lock:
+                            self._remove_pending_order_locked(cid_order)
+            elif st in ("CANCELED", "REJECTED"):
+                with self._lock:
+                    log_e = self._build_log_entry(
+                        ex,
+                        pr,
+                        f"PENDING_ORDER_{st}",
+                        redact_secrets(f"Order {cid_order} berstatus {st} di bursa."),
+                        float(p_order.get("price") or 0.0),
+                        "WARNING",
+                        is_live_order=True,
+                    )
+                    self._remove_pending_order_locked(cid_order, log_entry=log_e)
+            else:
+                updated = dict(p_order)
+                updated["status"] = st or updated.get("status", "AMBIGUOUS")
+                if status_res.order_id:
+                    updated["exchange_order_id"] = status_res.order_id
+                self._record_pending_order_atomic(updated)
+
+    def run_background_tick(self, now_ms: Optional[int] = None) -> None:
+        """
+        24/7 execution loop executed periodically by FastAPI lifespan (and directly in unit tests).
+        Supports full Paper Simulation AND fail-closed Live Spot execution:
+        0. Updates vps_runtime_mode & exchange connection status.
+        1. Reconciles any in-flight pending exchange orders BEFORE opening new entries/SOs.
+        2. Fetches fresh public market quotes (and live balances in live_full) outside the mutex.
+        3. Evaluates NO_LOSS_SELL / trailing exit & Smart Recovery Safety Orders on open cycles.
+        4. Evaluates new Tranche 1 Sniper entries across active_pairs respecting regime/exposure/daily-loss gates.
+        """
+        ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self._lock:
+            target_ex = str(self.config.get("target_exchange") or "INDODAX").upper()
+            vps_mode, vps_mode_msg = resolve_vps_runtime_mode(self.execution_mode, target_ex, self._adapters)
+            ex_status = {ex: adapter.credentials_status() for ex, adapter in self._adapters.items()}
+            self.last_market_context["vps_runtime_mode"] = vps_mode
+            self.last_market_context["vps_runtime_mode_reason"] = vps_mode_msg
+            self.last_market_context["exchange_connection_status"] = ex_status
+            self.last_market_context["heartbeat_ms"] = ts_ms
+            if vps_mode == "live_blocked_no_credentials":
+                self.last_market_context["message"] = vps_mode_msg
             if not self.bot_running:
                 return
-            now_ms = int(time.time() * 1000)
-            self.last_market_context["heartbeat_ms"] = now_ms
+            cfg = copy.deepcopy(self.config)
+            active_pairs = [str(p).strip().upper() for p in (cfg.get("active_pairs") or []) if str(p).strip()]
+            open_snapshot = [(c.cycle_id, c.exchange.upper(), c.pair.upper()) for c in self.cycles.values() if not c.closed]
+
+        # Step 1: Reconcile pending exchange orders BEFORE any new entry or SO
+        self._reconcile_pending_orders_step(ts_ms)
+
+        # Step 2: Fetch public tickers & optional live balances OUTSIDE mutex
+        pairs_to_poll = {(ex, pr) for _, ex, pr in open_snapshot}
+        for pr in active_pairs:
+            pairs_to_poll.add((target_ex, pr))
+
+        quotes: Dict[Tuple[str, str], Tuple[float, float, float]] = {}
+        for ex, pr in sorted(pairs_to_poll):
+            adapter = self._adapters.get(ex)
+            if adapter is None:
+                continue
+            try:
+                tk = adapter.fetch_ticker(pr)
+                if tk.last > 0 or tk.bid > 0:
+                    bid = tk.bid if tk.bid > 0 else tk.last
+                    ask = tk.ask if tk.ask > 0 else tk.last
+                    last = tk.last if tk.last > 0 else bid
+                    quotes[(ex, pr)] = (last, bid, ask)
+            except ExchangeAdapterError:
+                continue
+
+        if vps_mode == "live_full":
+            target_adapter = self._adapters.get(target_ex)
+            if target_adapter is not None and target_adapter.is_configured():
+                try:
+                    live_bals = target_adapter.fetch_balances()
+                    if isinstance(live_bals, dict):
+                        with self._lock:
+                            reserved_usdt = sum(
+                                float(o.get("allocated_capital_quote") or 0.0) * 0.20
+                                if int(o.get("tranche_number") or 1) == 1
+                                else float(o.get("allocated_capital_quote") or 0.0)
+                                for o in self.pending_exchange_orders.values()
+                                if str(o.get("side") or "").upper() == "BUY"
+                                and str(o.get("pair") or "").upper().endswith("/USDT")
+                            )
+                            reserved_idr = sum(
+                                float(o.get("allocated_capital_quote") or 0.0) * 0.20
+                                if int(o.get("tranche_number") or 1) == 1
+                                else float(o.get("allocated_capital_quote") or 0.0)
+                                for o in self.pending_exchange_orders.values()
+                                if str(o.get("side") or "").upper() == "BUY"
+                                and str(o.get("pair") or "").upper().endswith("/IDR")
+                            )
+                            if "USDT" in live_bals:
+                                self.wallets["usdt_available"] = max(0.0, float(live_bals["USDT"]) - reserved_usdt)
+                            if "IDR" in live_bals:
+                                self.wallets["idr_available"] = max(0.0, float(live_bals["IDR"]) - reserved_idr)
+                except ExchangeAdapterError as exc:
+                    with self._lock:
+                        self.last_market_context["message"] = redact_secrets(f"Gagal sinkron saldo {target_ex}: {exc}")
+
+        with self._lock:
+            if quotes:
+                pair_prices = dict(self.last_market_context.get("pair_prices") or {})
+                for (ex, pr), (last, _bid, _ask) in quotes.items():
+                    pair_prices[f"{ex}|{pr}"] = last
+                self.last_market_context["pair_prices"] = pair_prices
+                if active_pairs and (target_ex, active_pairs[0]) in quotes:
+                    self.last_market_context["price"] = quotes[(target_ex, active_pairs[0])][0]
             open_ids = [cid for cid, cyc in self.cycles.items() if not cyc.closed]
+            market_ctx = copy.deepcopy(self.last_market_context)
+            struct_4h_snap = copy.deepcopy(self.last_structural_4h)
+
+        # Step 3: Evaluate open cycles (Sell Gate + Recovery Safety Orders)
         for cid in open_ids:
             with self._lock:
+                if not self.bot_running:
+                    return
                 cyc = self.cycles.get(cid)
                 if cyc is None or cyc.closed:
                     continue
-                bid = cyc.best_bid_price if cyc.best_bid_price > 0 else cyc.current_price
-            if bid > 0:
+                cyc_mode = self.cycle_modes.get(cid, self.execution_mode)
+                q_tuple = quotes.get((cyc.exchange.upper(), cyc.pair.upper()))
+                pair_key = f"{cyc.exchange.upper()}|{cyc.pair.upper()}"
+                ctx_pair_price = float((market_ctx.get("pair_prices") or {}).get(pair_key) or 0.0)
+                if q_tuple is not None:
+                    cur_px, bid, ask = q_tuple
+                elif ctx_pair_price > 0:
+                    cur_px, bid, ask = ctx_pair_price, ctx_pair_price, ctx_pair_price
+                else:
+                    fallback_px = cyc.best_bid_price if cyc.best_bid_price > 0 else cyc.current_price
+                    cur_px, bid, ask = fallback_px, fallback_px, fallback_px
+                staged_cyc = copy.deepcopy(cyc)
+                has_pending_sell = self._has_pending_order(cyc.exchange, cyc.pair, "SELL")
+                has_pending_buy = self._has_pending_order(cyc.exchange, cyc.pair, "BUY")
+
+            if bid <= 0:
+                continue
+
+            if cyc_mode != "live_spot":
                 try:
-                    self.process_tick_or_attempt_sell_atomic(cid, bid, force_exit_requested=False, now_ms=now_ms)
+                    self.process_tick_or_attempt_sell_atomic(cid, bid, force_exit_requested=False, now_ms=ts_ms)
                 except KeyError:
                     continue
+            elif vps_mode != "live_full":
+                # Fail-closed monitoring only: update prices/telemetry without dispatching live orders or closing.
+                mon_dec = _PROFIT_GUARD.evaluate_sell_gate(staged_cyc, bid, trigger_reason="VPS_MONITOR_ONLY")
+                self._update_cycle_monitoring_atomic(cid, cur_px, bid, mon_dec)
+                continue
+            else:
+                # Live Spot full execution: dry-run tick first, dispatch Spot SELL only when gate approves
+                dry_dec = _PROFIT_GUARD.process_market_tick(
+                    staged_cyc,
+                    bid,
+                    force_exit_requested=False,
+                    trigger_reason="TRAILING_TAKE_PROFIT",
+                    configured_trailing_pullback_pct=cfg.get("trailing_pullback_percent"),
+                )
+                if dry_dec.allowed and not has_pending_sell:
+                    sell_cid = f"{cid}:SELL:{staged_cyc.active_tranches}"
+                    adapter = self._adapters.get(staged_cyc.exchange.upper())
+                    prec = _PROFIT_GUARD.precision_spec_for(staged_cyc.exchange, staged_cyc.pair)
+                    sell_qty = float(prec.quantize_qty_down(staged_cyc.total_coin_qty_dec))
+                    already_sent = False
+                    with self._lock:
+                        already_sent = self._store.has_idempotency_key(sell_cid) or (sell_cid in self.pending_exchange_orders)
+                    if adapter is not None and sell_qty > 0 and not already_sent:
+                        res = adapter.place_spot_order(
+                            pair=staged_cyc.pair,
+                            side="SELL",
+                            order_type="MARKET",
+                            quantity=sell_qty,
+                            price=None,
+                            client_order_id=sell_cid,
+                            post_only=False,
+                        )
+                        if res.status == "FILLED":
+                            fill_px = res.avg_fill_price if res.avg_fill_price > 0 else bid
+                            self.process_tick_or_attempt_sell_atomic(
+                                cycle_id=cid,
+                                best_bid_price=fill_px,
+                                force_exit_requested=True,
+                                trigger_reason=dry_dec.action_code,
+                                now_ms=ts_ms,
+                                idempotency=(sell_cid, cid, staged_cyc.exchange, staged_cyc.pair, "SELL", staged_cyc.active_tranches),
+                            )
+                            continue
+                        if res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
+                            self._record_pending_order_atomic(
+                                {
+                                    "client_order_id": sell_cid,
+                                    "cycle_id": cid,
+                                    "exchange": staged_cyc.exchange,
+                                    "pair": staged_cyc.pair,
+                                    "side": "SELL",
+                                    "order_type": res.order_type,
+                                    "tranche_number": staged_cyc.active_tranches,
+                                    "price": bid,
+                                    "quantity": sell_qty,
+                                    "allocated_capital_quote": 0.0,
+                                    "status": res.status,
+                                    "exchange_order_id": res.order_id,
+                                    "execution_mode": "live_spot",
+                                    "reason": dry_dec.action_code,
+                                    "payload": {"trigger_reason": dry_dec.action_code},
+                                    "created_at_ms": ts_ms,
+                                }
+                            )
+                            continue
+                else:
+                    self._update_cycle_monitoring_atomic(cid, cur_px, bid, dry_dec)
+
+            # Evaluate Safety Order if cycle still open & < 4 tranches
+            with self._lock:
+                if not self.bot_running:
+                    return
+                cyc_after = self.cycles.get(cid)
+                if cyc_after is None or cyc_after.closed or cyc_after.active_tranches >= 4:
+                    continue
+                if self._has_pending_order(cyc_after.exchange, cyc_after.pair, "BUY"):
+                    continue
+                if _normalize_execution_mode(self.cycle_modes.get(cid, self.execution_mode)) == "live_spot" and vps_mode != "live_full":
+                    continue
+                cyc_snap = copy.deepcopy(cyc_after)
+                sig_ctx = self._extract_signal_context_for_pair(
+                    cyc_snap.exchange,
+                    cyc_snap.pair,
+                    market_ctx,
+                    struct_4h_snap,
+                    cur_px,
+                )
+
+            so_dec = _PROFIT_GUARD.evaluate_safety_order_trigger(
+                cycle=cyc_snap,
+                current_price=cur_px,
+                atr_4h_pct=sig_ctx["atr_4h_pct"],
+                at_verified_support_60m_or_4h=sig_ctx["at_verified_support_60m_or_4h"],
+                has_15m_rsi_bullish_divergence=sig_ctx["has_15m_rsi_bullish_divergence"],
+                is_false_breakdown_spring=sig_ctx["is_false_breakdown_spring"],
+                min_drawdown_pct=float(cfg.get("dca_trigger_drop_pct", 1.8)),
+            )
+            if not so_dec.should_deploy_safety_order:
+                continue
+
+            so_cid = f"{cid}:T{so_dec.next_tranche_number}"
+            if _normalize_execution_mode(self.cycle_modes.get(cid, self.execution_mode)) != "live_spot":
+                self.deploy_safety_order_atomic(
+                    cycle_id=cid,
+                    fill_price=ask if ask > 0 else cur_px,
+                    reason=so_dec.reason,
+                    now_ms=ts_ms,
+                    idempotency_key=so_cid,
+                )
+            elif vps_mode == "live_full":
+                adapter = self._adapters.get(cyc_snap.exchange.upper())
+                if adapter is None:
+                    continue
+                buy_px = ask if ask > 0 else cur_px
+                prec = _PROFIT_GUARD.precision_spec_for(cyc_snap.exchange, cyc_snap.pair)
+                qty_d = prec.quantize_qty_down(_d(so_dec.safety_order_capital_quote) / _d(buy_px))
+                qty_f = float(qty_d)
+                with self._lock:
+                    already_so = self._store.has_idempotency_key(so_cid) or (so_cid in self.pending_exchange_orders)
+                if qty_f <= 0 or already_so:
+                    continue
+                res = adapter.place_spot_order(
+                    pair=cyc_snap.pair,
+                    side="BUY",
+                    order_type="MARKET",
+                    quantity=qty_f,
+                    price=None,
+                    client_order_id=so_cid,
+                    post_only=False,
+                )
+                if res.status == "FILLED":
+                    fill_px = res.avg_fill_price if res.avg_fill_price > 0 else buy_px
+                    self.deploy_safety_order_atomic(
+                        cycle_id=cid,
+                        fill_price=fill_px,
+                        reason=so_dec.reason,
+                        now_ms=ts_ms,
+                        idempotency_key=so_cid,
+                    )
+                elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
+                    self._record_pending_order_atomic(
+                        {
+                            "client_order_id": so_cid,
+                            "cycle_id": cid,
+                            "exchange": cyc_snap.exchange,
+                            "pair": cyc_snap.pair,
+                            "side": "BUY",
+                            "order_type": res.order_type,
+                            "tranche_number": so_dec.next_tranche_number,
+                            "price": buy_px,
+                            "quantity": qty_f,
+                            "allocated_capital_quote": so_dec.safety_order_capital_quote,
+                            "status": res.status,
+                            "exchange_order_id": res.order_id,
+                            "execution_mode": "live_spot",
+                            "reason": so_dec.reason,
+                            "payload": {},
+                            "created_at_ms": ts_ms,
+                        }
+                    )
+
+        # Step 4: Evaluate new Sniper Entry (Tranche 1 ~20% slot budget) across active_pairs
+        if vps_mode not in ("paper_full", "live_full"):
+            return
+
+        for pair in active_pairs:
+            with self._lock:
+                if not self.bot_running:
+                    return
+                if self._has_pending_order(target_ex, pair, "BUY"):
+                    continue
+                open_on_ex = [c for c in self.cycles.values() if not c.closed and c.exchange.upper() == target_ex]
+                if len(open_on_ex) >= int(cfg.get("max_open_positions", 2)):
+                    break
+                exp_gate = _EXPOSURE_GOVERNOR.evaluate_entry_exposure(
+                    exchange=target_ex,
+                    pair=pair,
+                    open_cycles=list(self.cycles.values()),
+                    cooldown_until_ms_by_pair=self.cooldown_until_ms,
+                    now_ms=ts_ms,
+                )
+                if not exp_gate.allowed:
+                    continue
+
+                quote_ccy = "IDR" if pair.endswith("/IDR") else "USDT"
+                breached, breach_msg = self._compute_daily_loss_breached(target_ex, quote_ccy, ts_ms)
+                if breached:
+                    self._record_log(target_ex, pair, "DAILY_LOSS_BREAKER", breach_msg, 0.0, "WARNING")
+                    break
+
+                q_tuple = quotes.get((target_ex, pair))
+                pair_key = f"{target_ex}|{pair}"
+                ctx_pair_price = float((market_ctx.get("pair_prices") or {}).get(pair_key) or 0.0)
+                if q_tuple is not None:
+                    entry_px = q_tuple[2] if q_tuple[2] > 0 else q_tuple[0]
+                elif ctx_pair_price > 0:
+                    entry_px = ctx_pair_price
+                else:
+                    entry_px = float(market_ctx.get("price") or 0.0) if pair == active_pairs[0] else 0.0
+                if entry_px <= 0.0:
+                    continue
+
+                sig_ctx = self._extract_signal_context_for_pair(target_ex, pair, market_ctx, struct_4h_snap, entry_px)
+                if not sig_ctx["entry_signal_ready"]:
+                    continue
+
+                regime_ok, _regime_reason = evaluate_market_regime_entry_gate(
+                    market_regime=sig_ctx["market_regime"],
+                    structural_4h_classification=sig_ctx["structural_4h_classification"],
+                    has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                )
+                if not regime_ok:
+                    continue
+
+                wallet_key = "idr_available" if quote_ccy == "IDR" else "usdt_available"
+                avail_quote = float(self.wallets.get(wallet_key, 0.0))
+                cap_alloc_pct = float(cfg.get("capital_allocation_pct") or 90.0) / 100.0
+                max_usable = avail_quote * cap_alloc_pct
+                configured_cap = float(cfg.get("order_capital") or 0.0)
+                total_pair_cap = min(configured_cap, max_usable) if configured_cap > 0 else avail_quote
+                if total_pair_cap <= 0.0:
+                    continue
+
+                prec = _PROFIT_GUARD.precision_spec_for(target_ex, pair)
+                t1_cap_d = _d(total_pair_cap) * Decimal("0.20")
+                if t1_cap_d < prec.min_notional or _d(avail_quote) < t1_cap_d:
+                    continue
+
+                bucket = sig_ctx["signal_bucket"] if sig_ctx["signal_bucket"] is not None else (ts_ms // 60_000)
+                clean_pair = pair.replace("/", "").lower()
+                cycle_id = f"vps-{target_ex.lower()}-{clean_pair}-{bucket}"
+                t1_cid = f"{cycle_id}:T1"
+                if self._store.has_idempotency_key(t1_cid) or cycle_id in self.cycles:
+                    continue
+
+            if vps_mode == "paper_full":
+                self.open_cycle_tranche1_atomic(
+                    cycle_id=cycle_id,
+                    exchange=target_ex,
+                    pair=pair,
+                    total_allocated_pair_capital=total_pair_cap,
+                    fill_price=entry_px,
+                    indodax_fee_mode=str(cfg.get("indodax_fee_mode") or "STANDARD_PPN_PPH"),
+                    reason="Auto VPS Paper Entry Tranche 1",
+                    now_ms=ts_ms,
+                    idempotency_key=t1_cid,
+                    market_regime=sig_ctx["market_regime"],
+                    structural_4h_classification=sig_ctx["structural_4h_classification"],
+                    has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                )
+            elif vps_mode == "live_full":
+                adapter = self._adapters.get(target_ex)
+                if adapter is None:
+                    continue
+                qty_d = prec.quantize_qty_down(t1_cap_d / _d(entry_px))
+                qty_f = float(qty_d)
+                if qty_f <= 0.0:
+                    continue
+                res = adapter.place_spot_order(
+                    pair=pair,
+                    side="BUY",
+                    order_type="MARKET",
+                    quantity=qty_f,
+                    price=None,
+                    client_order_id=t1_cid,
+                    post_only=False,
+                )
+                if res.status == "FILLED":
+                    fill_px = res.avg_fill_price if res.avg_fill_price > 0 else entry_px
+                    self.open_cycle_tranche1_atomic(
+                        cycle_id=cycle_id,
+                        exchange=target_ex,
+                        pair=pair,
+                        total_allocated_pair_capital=total_pair_cap,
+                        fill_price=fill_px,
+                        indodax_fee_mode=str(cfg.get("indodax_fee_mode") or "STANDARD_PPN_PPH"),
+                        reason="Auto VPS Live Entry Tranche 1",
+                        now_ms=ts_ms,
+                        idempotency_key=t1_cid,
+                        market_regime=sig_ctx["market_regime"],
+                        structural_4h_classification=sig_ctx["structural_4h_classification"],
+                        has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                    )
+                elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
+                    self._record_pending_order_atomic(
+                        {
+                            "client_order_id": t1_cid,
+                            "cycle_id": cycle_id,
+                            "exchange": target_ex,
+                            "pair": pair,
+                            "side": "BUY",
+                            "order_type": res.order_type,
+                            "tranche_number": 1,
+                            "price": entry_px,
+                            "quantity": qty_f,
+                            "allocated_capital_quote": total_pair_cap,
+                            "status": res.status,
+                            "exchange_order_id": res.order_id,
+                            "execution_mode": "live_spot",
+                            "reason": "Auto VPS Live Entry Tranche 1",
+                            "payload": {
+                                "market_regime": sig_ctx["market_regime"],
+                                "structural_4h_classification": sig_ctx["structural_4h_classification"],
+                                "has_15m_60m_bullish_reversal": sig_ctx["has_15m_60m_bullish_reversal"],
+                            },
+                            "created_at_ms": ts_ms,
+                        }
+                    )
+                else:
+                    with self._lock:
+                        self._record_log(
+                            target_ex,
+                            pair,
+                            "LIVE_ENTRY_REJECTED",
+                            redact_secrets(res.message or res.outcome),
+                            entry_px,
+                            "WARNING",
+                        )
 
     def start_bot_atomic(self, payload: Dict[str, Any]) -> None:
         with self._lock:
@@ -2364,6 +3277,9 @@ class VpsBotRuntime:
             }
             self.cycles = {cid: c for cid, c in self.cycles.items() if cid in live_cycle_ids}
             self.cycle_modes = {cid: m for cid, m in self.cycle_modes.items() if cid in live_cycle_ids}
+            self.pending_exchange_orders = {
+                k: v for k, v in self.pending_exchange_orders.items() if _normalize_execution_mode(v.get("execution_mode")) == "live_spot"
+            }
             self.closed_trades = [t for t in self.closed_trades if bool(t.get("is_live_order"))]
             self.execution_logs = [l for l in self.execution_logs if bool(l.get("is_live_order"))]
             self.cooldown_until_ms.clear()
@@ -2459,6 +3375,15 @@ class VpsBotRuntime:
                 )
             cfg_out = dict(self.config)
             cfg_out["strategy"] = strategy_id
+            target_ex = str(cfg_out.get("target_exchange") or ex).upper()
+            vps_mode, vps_mode_reason = resolve_vps_runtime_mode(self.execution_mode, target_ex, self._adapters)
+            ex_conn_status = {
+                ex_name: adapter.credentials_status()
+                for ex_name, adapter in self._adapters.items()
+            }
+            ctx_msg = str(self.last_market_context.get("message") or "").strip()
+            if vps_mode == "live_blocked_no_credentials" and not ctx_msg:
+                ctx_msg = vps_mode_reason
             payload = {
                 "status": "ok",
                 "timestamp_ms": int(time.time() * 1000),
@@ -2469,6 +3394,27 @@ class VpsBotRuntime:
                 "bot_running": self.bot_running,
                 "is_running": self.bot_running,
                 "execution_mode": _normalize_execution_mode(self.execution_mode),
+                "vps_runtime_mode": vps_mode,
+                "vps_runtime_mode_reason": vps_mode_reason,
+                "exchange_connection_status": ex_conn_status,
+                "pending_orders_count": len(self.pending_exchange_orders),
+                "pending_exchange_orders": [
+                    {
+                        "client_order_id": str(o.get("client_order_id") or ""),
+                        "cycle_id": str(o.get("cycle_id") or ""),
+                        "exchange": str(o.get("exchange") or ""),
+                        "pair": str(o.get("pair") or ""),
+                        "side": str(o.get("side") or ""),
+                        "order_type": str(o.get("order_type") or ""),
+                        "tranche_number": int(o.get("tranche_number") or 1),
+                        "price": float(o.get("price") or 0.0),
+                        "quantity": float(o.get("quantity") or 0.0),
+                        "status": str(o.get("status") or ""),
+                        "reason": redact_secrets(str(o.get("reason") or "")),
+                    }
+                    for o in self.pending_exchange_orders.values()
+                ],
+                "last_market_context_message": ctx_msg or vps_mode_reason,
                 "no_loss_sell_invariant_active": True,
                 "safe_max_pairs": _EXPOSURE_GOVERNOR.safe_max_pairs_for(ex),
                 "wallets": dict(self.wallets),
@@ -2483,8 +3429,8 @@ class VpsBotRuntime:
                 "structural_4h": self.last_structural_4h,
                 "tier_alarms": list(self.last_alarms[-20:]),
                 "heartbeat_error_count": self.heartbeat_error_count,
-                "last_heartbeat_error": self.last_heartbeat_error,
-                "message": "VPS Profit-Only Guard (NO_LOSS_SELL) aktif",
+                "last_heartbeat_error": redact_secrets(self.last_heartbeat_error),
+                "message": vps_mode_reason if vps_mode == "live_blocked_no_credentials" else "VPS Profit-Only Guard (NO_LOSS_SELL) aktif",
             }
             if self.last_market_context:
                 for mk in ("price", "high_24h", "low_24h", "change_24h", "confluence_score", "rsi14", "market_regime", "summary", "candles"):
@@ -2904,6 +3850,25 @@ if HAS_FASTAPI:
     ) -> Dict[str, Any]:
         _verify_api_token(x_api_token, request)
         reason = str((payload or {}).get("reason", "Bot stopped"))
+        await asyncio.to_thread(_VPS_RUNTIME.stop_bot_atomic, reason)
+        state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
+        return {
+            "ok": True,
+            "status": "STOPPED",
+            "bot_running": False,
+            "is_running": False,
+            "message": reason,
+            "state": state,
+        }
+
+    @app.post("/api/bot/emergency-stop")
+    async def emergency_stop_vps_bot(
+        request: Request,
+        payload: Optional[Dict[str, Any]] = None,
+        x_api_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_api_token(x_api_token, request)
+        reason = str((payload or {}).get("reason", "Emergency Stop VPS aktif: entry & Safety Order dihentikan"))
         await asyncio.to_thread(_VPS_RUNTIME.stop_bot_atomic, reason)
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
         return {

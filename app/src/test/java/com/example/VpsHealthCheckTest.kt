@@ -8,6 +8,11 @@ import com.example.data.local.ExecutionEngineMode
 import com.example.data.local.SettingsDataStore
 import com.example.data.local.VpsConnectionStatus
 import com.example.data.network.RetrofitClient
+import com.example.model.AppSettings
+import com.example.model.BotState
+import com.example.model.ChartTimeframe
+import com.example.model.Exchange
+import com.example.model.MacroTimeframe
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -348,6 +353,126 @@ class VpsHealthCheckTest {
       )
       assertEquals(VpsConnectionStatus.FAILED, result.status)
       assertTrue("Expected HTTP 429 rate-limit detail, got: ${result.message}", result.message.contains("Terlalu banyak percobaan"))
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
+  fun syncBotAndMarketStateParsesVpsRuntimeModeAndExchangeStatus() = runBlocking {
+    val server = MockWebServer()
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse = when {
+        request.path?.startsWith("/api/state") == true -> MockResponse()
+          .setResponseCode(200)
+          .setBody(
+            """
+            {
+              "status": "ok",
+              "bot_running": true,
+              "execution_mode": "LIVE_SPOT_TRADE_ONLY",
+              "vps_runtime_mode": "live_blocked_no_credentials",
+              "vps_runtime_mode_reason": "Kredensial API bursa di env VPS belum lengkap",
+              "pending_orders_count": 2,
+              "last_market_context_message": "Menunggu konfirmasi D1",
+              "exchange_connection_status": {
+                "indodax": {"exchange": "indodax", "configured": false, "circuit_open": false, "consecutive_failures": 0, "last_error": null},
+                "binance": {"exchange": "binance", "configured": true, "circuit_open": true, "consecutive_failures": 3, "last_error": "HTTP 429"}
+              }
+            }
+            """.trimIndent(),
+          )
+        request.path?.startsWith("/api/market-analysis") == true -> MockResponse()
+          .setResponseCode(200)
+          .setBody("""{"status":"ok","pair":"BTC/IDR","exchange":"indodax","last_price":1500000000.0}""")
+        else -> MockResponse().setResponseCode(404)
+      }
+    }
+    server.start()
+    try {
+      val repo = createRepo()
+      val cfg = ExecutionEngineConfig(
+        executionMode = ExecutionEngineMode.VPS_CLOUD,
+        vpsBaseUrl = server.url("/").toString(),
+        vpsApiToken = "tok-123",
+      )
+      val res = repo.syncBotAndMarketState(
+        currentBotState = BotState(),
+        selectedExchange = Exchange.INDODAX,
+        selectedPair = "BTC/IDR",
+        macroTf = MacroTimeframe.D1,
+        chartTf = ChartTimeframe.H1,
+        settings = AppSettings(),
+        config = cfg,
+      )
+      assertTrue(res.isSuccess)
+      val snapshot = res.getOrThrow()
+      assertEquals("live_blocked_no_credentials", snapshot.vpsRuntimeMode)
+      assertEquals("Kredensial API bursa di env VPS belum lengkap", snapshot.vpsRuntimeModeReason)
+      assertEquals(2, snapshot.pendingOrdersCount)
+      assertEquals("Menunggu konfirmasi D1", snapshot.lastContextMessage)
+      assertEquals(false, snapshot.exchangeConnectionStatus["indodax"]?.configured)
+      assertEquals(true, snapshot.exchangeConnectionStatus["binance"]?.circuitOpen)
+      assertEquals(3, snapshot.exchangeConnectionStatus["binance"]?.consecutiveFailures)
+      assertEquals("live_blocked_no_credentials", repo.lastRuntimeMetadata.runtimeMode)
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test
+  fun emergencyStopBotCallsEmergencyEndpointAndFallsBackToStopOn404() = runBlocking {
+    val recordedPaths = mutableListOf<String?>()
+    val server = MockWebServer()
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse {
+        recordedPaths.add(request.path)
+        return when (request.path) {
+          "/api/bot/emergency-stop" -> if (recordedPaths.count { it == "/api/bot/emergency-stop" } == 1) {
+            MockResponse()
+              .setResponseCode(200)
+              .setBody(
+                """
+                {
+                  "status": "ok",
+                  "bot_running": false,
+                  "state": {
+                    "status": "ok",
+                    "bot_running": false,
+                    "vps_runtime_mode": "paper_full",
+                    "pending_orders_count": 0
+                  }
+                }
+                """.trimIndent(),
+              )
+          } else {
+            MockResponse().setResponseCode(404)
+          }
+          "/api/bot/stop" -> MockResponse()
+            .setResponseCode(200)
+            .setBody("""{"status":"ok","bot_running":false,"state":{"status":"ok","bot_running":false,"vps_runtime_mode":"paper_full"}}""")
+          else -> MockResponse().setResponseCode(404)
+        }
+      }
+    }
+    server.start()
+    try {
+      val repo = createRepo()
+      val cfg = ExecutionEngineConfig(
+        executionMode = ExecutionEngineMode.VPS_CLOUD,
+        vpsBaseUrl = server.url("/").toString(),
+        vpsApiToken = "tok-123",
+      )
+      val runningState = BotState(isRunning = true)
+      val firstRes = repo.emergencyStopBot(runningState, "Emergency stop test", cfg)
+      assertTrue(firstRes.isSuccess)
+      assertEquals(false, firstRes.getOrThrow().isRunning)
+      assertEquals(listOf("/api/bot/emergency-stop"), recordedPaths)
+
+      val secondRes = repo.emergencyStopBot(runningState, "Legacy fallback test", cfg)
+      assertTrue(secondRes.isSuccess)
+      assertEquals(false, secondRes.getOrThrow().isRunning)
+      assertEquals(listOf("/api/bot/emergency-stop", "/api/bot/emergency-stop", "/api/bot/stop"), recordedPaths)
     } finally {
       server.shutdown()
     }

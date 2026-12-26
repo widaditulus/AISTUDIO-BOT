@@ -465,6 +465,7 @@ fun QuantPulseApp(
                 onConfirmEmergencyForceClose = viewModel::confirmEmergencyForceClose,
                 onDismissEmergencyForceClose = viewModel::dismissEmergencyForceClose,
                 onConsumeBotNavigationRequest = viewModel::consumeBotNavigationRequest,
+                onEmergencyStopVps = { viewModel.emergencyStopVpsBot() },
               )
               MainTab.FEE_CALCULATOR -> FeeCalculatorScreen(
                 uiState = uiState,
@@ -526,6 +527,8 @@ fun QuantPulseApp(
         botState = uiState.botState,
         settings = uiState.settings,
         isVpsCloud = uiState.executionConfig.isVpsCloud,
+        vpsRuntimeMode = uiState.vpsRuntimeMode,
+        vpsRuntimeModeReason = uiState.vpsRuntimeModeReason,
         onConfirm = {
           if (pendingToggle && !uiState.executionConfig.isVpsCloud && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -624,6 +627,9 @@ fun QuantPulseApp(
       hasActiveLiveSpotPositions = uiState.botState.openPositions.any { it.isLiveOrder },
       vpsLastSyncedMillis = uiState.vpsLastSyncedMillis,
       vpsConnectionError = uiState.vpsConnectionError,
+      vpsRuntimeMode = uiState.vpsRuntimeMode,
+      vpsRuntimeModeReason = uiState.vpsRuntimeModeReason,
+      vpsExchangeConnectionStatus = uiState.vpsExchangeConnectionStatus,
     )
   }
 
@@ -937,6 +943,7 @@ private fun QuantPulseTopHeader(
           isVpsCloud = isVpsEngine,
           isBotRunning = isBotRunning,
           isVpsConnected = isVpsConnected,
+          vpsRuntimeMode = uiState.vpsRuntimeMode,
         )
         val (engineFg, engineBg, engineBorder) = when (engineBadge.tone) {
           com.example.ui.components.EngineBadgeTone.LOCAL_ACTIVE -> Triple(

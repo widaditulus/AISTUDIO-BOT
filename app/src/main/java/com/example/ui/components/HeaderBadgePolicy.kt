@@ -39,9 +39,15 @@ object HeaderBadgePolicy {
     isVpsCloud: Boolean,
     isBotRunning: Boolean,
     isVpsConnected: Boolean,
+    vpsRuntimeMode: String? = null,
   ): HeaderEngineBadge = when {
     isVpsCloud && isVpsConnected -> HeaderEngineBadge(
-      label = "VPS · Terhubung (Pantau)",
+      label = when (vpsRuntimeMode?.trim()?.lowercase()) {
+        "paper_full" -> "VPS · Eksekusi Penuh (Paper)"
+        "live_full" -> "VPS · Eksekusi Penuh (Live VPS)"
+        "live_blocked_no_credentials" -> "VPS · Pemantauan Saja"
+        else -> "VPS · Terhubung (Pantau)"
+      },
       tone = EngineBadgeTone.VPS_CONNECTED,
       isPulsing = true,
     )
@@ -66,11 +72,26 @@ object HeaderBadgePolicy {
     isVpsCloud: Boolean,
     isBotRunning: Boolean = false,
     isVpsConnected: Boolean = true,
+    vpsRuntimeMode: String? = null,
   ): String = engineBadge(
     isVpsCloud = isVpsCloud,
     isBotRunning = isBotRunning,
     isVpsConnected = isVpsConnected,
+    vpsRuntimeMode = vpsRuntimeMode,
   ).label
+
+  fun vpsRuntimeModeDisplayLabel(
+    vpsRuntimeMode: String?,
+    isVpsConnected: Boolean,
+  ): String {
+    if (!isVpsConnected) return "VPS Terputus"
+    return when (vpsRuntimeMode?.trim()?.lowercase()) {
+      "paper_full" -> "Eksekusi Penuh (Paper)"
+      "live_full" -> "Eksekusi Penuh (Live VPS)"
+      "live_blocked_no_credentials" -> "Pemantauan Saja"
+      else -> "Pemantauan Saja"
+    }
+  }
 
   fun isVpsProvenConnected(
     isInternetConnected: Boolean,

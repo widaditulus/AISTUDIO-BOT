@@ -159,6 +159,9 @@ class DashboardTelemetryResponse:
     positions: List[PositionTelemetryPayload]
     tier_alarms: List[TierAlarmPayload]
     generated_at_ms: int
+    vps_runtime_mode: str = "paper_full"
+    exchange_connection_status: Dict[str, Any] = field(default_factory=dict)
+    last_market_context_message: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return _sanitize_json_tree(
@@ -169,6 +172,9 @@ class DashboardTelemetryResponse:
                 "positions": [p.to_dict() for p in self.positions],
                 "tier_alarms": [a.to_dict() for a in self.tier_alarms],
                 "generated_at_ms": self.generated_at_ms,
+                "vps_runtime_mode": self.vps_runtime_mode,
+                "exchange_connection_status": self.exchange_connection_status,
+                "last_market_context_message": self.last_market_context_message,
             }
         )
 
@@ -406,6 +412,9 @@ def build_dashboard_telemetry(
     executor: Optional[ProfitGuardExecutor] = None,
     last_sell_decision: Optional[SellGateDecision] = None,
     now_ms: Optional[int] = None,
+    vps_runtime_mode: str = "paper_full",
+    exchange_connection_status: Optional[Dict[str, Any]] = None,
+    last_market_context_message: str = "",
 ) -> DashboardTelemetryResponse:
     exec_inst = executor or ProfitGuardExecutor()
     ts = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -467,4 +476,7 @@ def build_dashboard_telemetry(
         positions=pos_payloads,
         tier_alarms=alarms,
         generated_at_ms=ts,
+        vps_runtime_mode=vps_runtime_mode,
+        exchange_connection_status=dict(exchange_connection_status or {}),
+        last_market_context_message=last_market_context_message,
     )

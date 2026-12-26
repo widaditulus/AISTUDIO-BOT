@@ -1498,12 +1498,20 @@ fun BotSafetyConfirmationDialog(
   botState: BotState,
   settings: AppSettings,
   isVpsCloud: Boolean = false,
+  vpsRuntimeMode: String? = null,
+  vpsRuntimeModeReason: String = "",
   onConfirm: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   val primaryPair = botState.config.activePairs.firstOrNull() ?: botState.config.targetExchange.pairs.first()
   val feeProfile = settings.feeProfileFor(botState.config.targetExchange, primaryPair)
   val isLive = botState.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY
+  val vpsModeLabel = when (vpsRuntimeMode?.trim()?.lowercase()) {
+    "paper_full" -> "VPS · Eksekusi Penuh (Paper)"
+    "live_full" -> "VPS · Eksekusi Penuh (Live VPS)"
+    "live_blocked_no_credentials" -> "VPS · Pemantauan Saja"
+    else -> "VPS — Pemantauan Saja"
+  }
   AlertDialog(
     onDismissRequest = onDismiss,
     containerColor = CardSurface,
@@ -1533,19 +1541,25 @@ fun BotSafetyConfirmationDialog(
           text = when {
             !targetRunning ->
               if (isVpsCloud) {
-                "Perintah berhenti akan dikirim ke server VPS (Pemantauan Saja). Siklus trading pasar penuh belum berjalan di VPS."
+                "Perintah berhenti akan dikirim ke server VPS. Entry baru dan Safety Order dihentikan segera; posisi terbuka tetap dijaga pagar NO_LOSS_SELL."
               } else {
                 "Bot akan dihentikan sekarang dan tidak lagi memantau sinyal atau mengeksekusi transaksi otomatis."
               }
+            isVpsCloud && vpsRuntimeMode == "live_full" ->
+              "Eksekusi Penuh (Live VPS): server VPS terkonfirmasi siap menjalankan order Spot riil 24/7 menggunakan kredensial env VPS."
+            isVpsCloud && vpsRuntimeMode == "paper_full" ->
+              "Eksekusi Penuh (Paper): server VPS menjalankan siklus entry, Safety Order, dan exit simulasi 24/7 secara otomatis."
+            isVpsCloud && vpsRuntimeMode == "live_blocked_no_credentials" ->
+              "Peringatan Fail-Closed: Live VPS belum aktif (${vpsRuntimeModeReason.ifBlank { "kredensial env / flag belum aktif" }}). VPS berjalan dalam Pemantauan Saja."
             isVpsCloud ->
-              "Mode VPS — Pemantauan Saja: perintah dikirim ke server VPS untuk pemantauan & simulasi. Siklus trading pasar penuh belum berjalan di VPS."
+              "Perintah dikirim ke server VPS 24/7 untuk menjalankan mode aktif sesuai konfigurasi server."
             isLive ->
               "Perhatian: Bot akan mengeksekusi beli dan jual nyata pada akun trading Spot Anda (izin penarikan dan transfer tetap diblokir penuh)."
             else ->
               "Tinjau bursa target, modal per order, target profit, dan biaya round-trip sebelum mengaktifkan bot simulasi."
           },
           style = MaterialTheme.typography.bodyMedium,
-          color = if (isLive && targetRunning) AmberSignal else TextSecondary,
+          color = if ((isLive && targetRunning) || (isVpsCloud && vpsRuntimeMode == "live_blocked_no_credentials")) AmberSignal else TextSecondary,
         )
         Column(
           modifier = Modifier
@@ -1557,7 +1571,7 @@ fun BotSafetyConfirmationDialog(
         ) {
           SafetySummaryRow(
             "Mesin Eksekusi",
-            if (isVpsCloud) "VPS — Pemantauan Saja" else "Lokal HP (Latar Belakang)",
+            if (isVpsCloud) vpsModeLabel else "Lokal HP (Latar Belakang)",
             valueColor = if (isVpsCloud) Ema21Cyan else BullishEmerald,
           )
           SafetySummaryRow("Mode Bot", if (isLive) "Akun Asli (Spot)" else "Simulasi (Paper)")

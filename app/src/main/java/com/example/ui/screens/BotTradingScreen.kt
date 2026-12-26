@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -41,7 +42,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.bot.BotEntryGuard
 import com.example.data.bot.BotRiskEvaluator
 import com.example.data.bot.CapitalAmmoGuard
@@ -65,6 +68,7 @@ import com.example.ui.components.AutoAltcoinOrchestratorBotCard
 import com.example.ui.components.BotExecutionModeSelector
 import com.example.ui.components.ExchangePolicyBannerCard
 import com.example.ui.components.FirstRunWizardCard
+import com.example.ui.components.HeaderBadgePolicy
 import com.example.ui.components.LiveAccountSecurityCard
 import com.example.ui.components.LiveBotTradingMonitorDialog
 import com.example.ui.components.LiveBotTradingTerminalCard
@@ -103,7 +107,10 @@ import com.example.ui.screens.bot.StickyBotActionBar
 import com.example.ui.screens.bot.StickyBotMarketHeader
 import com.example.ui.screens.bot.Structural4hGatekeeperCard
 import com.example.ui.screens.bot.VirtualWalletsCard
+import com.example.ui.theme.AmberSignal
+import com.example.ui.theme.BearishRose
 import com.example.ui.theme.BorderSubtle
+import com.example.ui.theme.BullishEmerald
 import com.example.ui.theme.CardSurface
 import com.example.ui.theme.Ema21Cyan
 import com.example.ui.theme.ObsidianBg
@@ -187,6 +194,7 @@ fun BotTradingScreen(
   onConfirmEmergencyForceClose: () -> Unit = {},
   onDismissEmergencyForceClose: () -> Unit = {},
   onConsumeBotNavigationRequest: () -> Unit = {},
+  onEmergencyStopVps: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var isAssetSheetOpen by remember { mutableStateOf(false) }
@@ -504,6 +512,101 @@ fun BotTradingScreen(
           strategyLabel = botState.config.strategy.shortNumberLabel,
           onRequestToggleBot = onRequestToggleBot,
         )
+        if (uiState.executionConfig.isVpsCloud) {
+          val isVpsConnected = HeaderBadgePolicy.isVpsProvenConnected(
+            isInternetConnected = uiState.isInternetConnected,
+            vpsConnectionError = uiState.vpsConnectionError,
+            vpsLastSyncedMillis = uiState.vpsLastSyncedMillis,
+            vpsTestStatus = uiState.vpsTestResult.status,
+          )
+          val runtimeModeNormalized = uiState.vpsRuntimeMode.trim().lowercase()
+          val vpsRuntimeLabel = HeaderBadgePolicy.vpsRuntimeModeDisplayLabel(
+            vpsRuntimeMode = uiState.vpsRuntimeMode,
+            isVpsConnected = isVpsConnected,
+          )
+          val isBlocked = runtimeModeNormalized == "live_blocked_no_credentials"
+          val isLiveFull = runtimeModeNormalized == "live_full"
+          val bannerAccent = when {
+            !isVpsConnected || isBlocked -> BearishRose
+            isLiveFull -> BullishEmerald
+            runtimeModeNormalized == "paper_full" -> Ema21Cyan
+            else -> AmberSignal
+          }
+          val statusSubtitle = when {
+            !isVpsConnected ->
+              uiState.vpsConnectionError?.takeIf { it.isNotBlank() }
+                ?: "Koneksi VPS terputus. Cek URL/token di Pengaturan."
+            isBlocked ->
+              uiState.vpsRuntimeModeReason.takeIf { it.isNotBlank() }
+                ?: "Eksekusi Live VPS diblokir: kredensial API bursa di server belum lengkap."
+            uiState.vpsPendingOrdersCount > 0 ->
+              "Pending order: ${uiState.vpsPendingOrdersCount}"
+            uiState.vpsLastContextMessage.isNotBlank() ->
+              uiState.vpsLastContextMessage
+            else -> null
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(10.dp))
+              .background(CardSurface)
+              .border(BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f)), RoundedCornerShape(10.dp))
+              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .testTag("vps_bot_runtime_banner"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = "VPS 24/7 · $vpsRuntimeLabel",
+                style = MaterialTheme.typography.labelMedium.copy(
+                  fontWeight = FontWeight.Bold,
+                  fontSize = 11.5.sp,
+                ),
+                color = bannerAccent,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              if (!statusSubtitle.isNullOrBlank()) {
+                Text(
+                  text = statusSubtitle,
+                  style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                  color = if (!isVpsConnected || isBlocked) BearishRose else TextSecondary,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+            if (botState.isRunning) {
+              OutlinedButton(
+                onClick = onEmergencyStopVps,
+                modifier = Modifier
+                  .heightIn(min = 48.dp)
+                  .testTag("emergency_stop_vps_button"),
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, BearishRose.copy(alpha = 0.7f)),
+                colors = ButtonDefaults.outlinedButtonColors(
+                  containerColor = BearishRose.copy(alpha = 0.14f),
+                  contentColor = BearishRose,
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+              ) {
+                Text(
+                  text = "Hentikan Darurat VPS",
+                  style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                  ),
+                  maxLines = 1,
+                  softWrap = false,
+                )
+              }
+            }
+          }
+        }
         BotSubTabSegmentedBar(
           selectedTab = selectedSubTab,
           openPositionsCount = displayedPositions.size,
@@ -1067,6 +1170,8 @@ fun BotSafetyConfirmationDialog(
   botState: BotState,
   settings: com.example.model.AppSettings,
   isVpsCloud: Boolean = false,
+  vpsRuntimeMode: String? = null,
+  vpsRuntimeModeReason: String = "",
   onConfirm: () -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -1075,6 +1180,8 @@ fun BotSafetyConfirmationDialog(
     botState = botState,
     settings = settings,
     isVpsCloud = isVpsCloud,
+    vpsRuntimeMode = vpsRuntimeMode,
+    vpsRuntimeModeReason = vpsRuntimeModeReason,
     onConfirm = onConfirm,
     onDismiss = onDismiss,
   )

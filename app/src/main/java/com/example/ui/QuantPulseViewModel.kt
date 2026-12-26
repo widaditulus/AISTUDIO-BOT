@@ -66,6 +66,7 @@ import com.example.data.network.ExchangeCandleBundle
 import com.example.data.network.OrderReconcileOutcome
 import com.example.data.network.OrderReconcileResult
 import com.example.data.network.ExchangePolicyDetector
+import com.example.data.network.VpsExchangeStatusDto
 import com.example.data.quant.BearishDecisionGuard
 import com.example.data.quant.BearishEntryGate
 import com.example.data.quant.MomentumAlertEvaluator
@@ -230,6 +231,11 @@ data class QuantPulseUiState(
   val vpsConnectionError: String? = null,
   val vpsLastSyncedMillis: Long = 0L,
   val vpsLastLatencyMs: Long? = null,
+  val vpsRuntimeMode: String = "unknown",
+  val vpsRuntimeModeReason: String = "",
+  val vpsExchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
+  val vpsPendingOrdersCount: Int = 0,
+  val vpsLastContextMessage: String = "",
   val fullMarketScanByExchange: Map<Exchange, FullMarketScanSnapshot> = emptyMap(),
   val isScanningFullMarket: Boolean = false,
   val orchestratorDecision: OrchestrationDecision = OrchestrationDecision(),
@@ -1895,6 +1901,11 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         it.copy(
           executionConfig = it.executionConfig.copy(executionMode = ExecutionEngineMode.LOCAL_DEVICE),
           vpsConnectionError = null,
+          vpsRuntimeMode = "unknown",
+          vpsRuntimeModeReason = "",
+          vpsExchangeConnectionStatus = emptyMap(),
+          vpsPendingOrdersCount = 0,
+          vpsLastContextMessage = "",
           snackbarMessage = "Dialihkan ke Mode Lokal (HP) — bot berjalan mandiri di perangkat ini",
         )
       }
@@ -1976,6 +1987,11 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             vpsConnectionError = null,
             vpsLastSyncedMillis = sync.syncedAtMillis,
             vpsLastLatencyMs = sync.latencyMs,
+            vpsRuntimeMode = sync.vpsRuntimeMode ?: cur.vpsRuntimeMode,
+            vpsRuntimeModeReason = sync.vpsRuntimeModeReason ?: cur.vpsRuntimeModeReason,
+            vpsExchangeConnectionStatus = sync.exchangeConnectionStatus.ifEmpty { cur.vpsExchangeConnectionStatus },
+            vpsPendingOrdersCount = sync.pendingOrdersCount,
+            vpsLastContextMessage = sync.lastContextMessage ?: cur.vpsLastContextMessage,
             vpsTestResult = if (cur.vpsTestResult.status != VpsConnectionStatus.TESTING) {
               VpsConnectionTestResult(
                 status = VpsConnectionStatus.CONNECTED,
@@ -2099,12 +2115,17 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
       )
     viewModelScope.launch {
       executionConfigStore.saveExecutionConfig(nextExecConfig)
-      if (vpsEndpointChanged) {
+      if (vpsEndpointChanged || executionMode != ExecutionEngineMode.VPS_CLOUD) {
         _uiState.update { cur ->
           cur.copy(
-            vpsLastSyncedMillis = 0L,
+            vpsLastSyncedMillis = if (vpsEndpointChanged) 0L else cur.vpsLastSyncedMillis,
             vpsConnectionError = null,
-            vpsTestResult = VpsConnectionTestResult(),
+            vpsRuntimeMode = "unknown",
+            vpsRuntimeModeReason = "",
+            vpsExchangeConnectionStatus = emptyMap(),
+            vpsPendingOrdersCount = 0,
+            vpsLastContextMessage = "",
+            vpsTestResult = if (vpsEndpointChanged) VpsConnectionTestResult() else cur.vpsTestResult,
           )
         }
       }
@@ -2823,7 +2844,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
   fun requestBotToggle() {
     val s = _uiState.value
     val target = !s.botState.isRunning
-    if (target && s.botState.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY) {
+    if (target && s.botState.executionMode == BotExecutionMode.LIVE_SPOT_TRADE_ONLY && !s.executionConfig.isVpsCloud) {
       val ex = s.botState.config.targetExchange
       if (!isExchangeVerifiedTradeOnly(ex)) {
         _uiState.update {
@@ -2851,6 +2872,66 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
     val target = _uiState.value.pendingBotToggleTarget ?: return
     _uiState.update { it.copy(pendingBotToggleTarget = null) }
     viewModelScope.launch {
+      val preSnap = _uiState.value
+      val preExec = preSnap.executionConfig
+      if (preExec.isVpsCloud) {
+        val currentBot = preSnap.botState
+        val currentSettings = preSnap.settings
+        if (target && currentBot.executionMode == BotExecutionMode.PAPER_SIMULATION) {
+          val validationError = validatePaperStartSelection(preSnap)
+          if (validationError != null) {
+            _uiState.update { it.copy(snackbarMessage = validationError) }
+            return@launch
+          }
+        }
+        val hasLive = currentBot.openPositions.any { it.isLiveOrder }
+        if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+          BotTradingForegroundService.stop(getApplication())
+        }
+        val activeRepo = activeTradingRepository(preExec)
+        val commandResult = if (target) {
+          activeRepo.startBot(currentBot, currentSettings, preExec)
+        } else {
+          activeRepo.stopBot(currentBot, "Bot dihentikan oleh pengguna", preExec)
+        }
+        commandResult.onSuccess { updated ->
+          val meta = hybridBotRouter.vpsRepository.lastRuntimeMetadata
+          val modeCode = meta.runtimeMode
+          val startMessage = when (modeCode) {
+            "live_full" -> "Bot VPS 24/7 aktif — Eksekusi Penuh (Live VPS)"
+            "paper_full" -> "Bot VPS 24/7 aktif — Eksekusi Penuh (Paper)"
+            "live_blocked_no_credentials" ->
+              "Mode VPS Pemantauan Saja (Live belum aktif: ${meta.runtimeModeReason.orEmpty().ifBlank { "kredensial env belum aktif" }})"
+            else -> "Bot VPS 24/7 aktif"
+          }
+          _uiState.update {
+            it.copy(
+              botState = updated,
+              vpsConnectionError = null,
+              vpsRuntimeMode = modeCode ?: it.vpsRuntimeMode,
+              vpsRuntimeModeReason = meta.runtimeModeReason ?: it.vpsRuntimeModeReason,
+              vpsExchangeConnectionStatus = meta.exchangeConnectionStatus.ifEmpty { it.vpsExchangeConnectionStatus },
+              vpsPendingOrdersCount = meta.pendingOrdersCount,
+              vpsLastContextMessage = meta.lastContextMessage ?: it.vpsLastContextMessage,
+              snackbarMessage = if (target) startMessage else "Bot VPS 24/7 dihentikan — entry & Safety Order berhenti",
+            )
+          }
+          if (target) {
+            ensureVpsPollingLoopActive()
+            refreshBotAdvisoryAnalysisIfNeeded(force = true)
+          }
+        }.onFailure { err ->
+          val msg = err.localizedMessage ?: "Gagal mengirim perintah bot ke server VPS"
+          _uiState.update {
+            it.copy(
+              vpsConnectionError = msg,
+              snackbarMessage = msg,
+            )
+          }
+        }
+        return@launch
+      }
+
       botMutationMutex.withLock {
         val stateSnapshot = _uiState.value
         val currentBot = stateSnapshot.botState
@@ -2872,44 +2953,6 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val activeRepo = activeTradingRepository(execConfig)
-        if (execConfig.isVpsCloud) {
-          // Hemat baterai hanya jika tidak ada posisi live_spot aktif yang perlu perlindungan lokal
-          val hasLive = currentBot.openPositions.any { it.isLiveOrder }
-          if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
-            BotTradingForegroundService.stop(getApplication())
-          }
-          val commandResult = if (target) {
-            activeRepo.startBot(currentBot, currentSettings, execConfig)
-          } else {
-            activeRepo.stopBot(currentBot, "Bot dihentikan oleh pengguna", execConfig)
-          }
-          commandResult.onSuccess { updated ->
-            _uiState.update {
-              it.copy(
-                botState = updated,
-                vpsConnectionError = null,
-                snackbarMessage = if (target) {
-                  "Mode VPS — Pemantauan Saja aktif (eksekusi live tetap wajib di HP)"
-                } else {
-                  "Mode VPS — Pemantauan Saja dihentikan"
-                },
-              )
-            }
-            if (target) {
-              ensureVpsPollingLoopActive()
-              refreshBotAdvisoryAnalysisIfNeeded(force = true)
-            }
-          }.onFailure { err ->
-            val msg = err.localizedMessage ?: "Gagal mengirim perintah bot ke server VPS"
-            _uiState.update {
-              it.copy(
-                vpsConnectionError = msg,
-                snackbarMessage = msg,
-              )
-            }
-          }
-          return@withLock
-        }
 
         val startedOrStopped = if (target) {
           activeRepo.startBot(currentBot, currentSettings, execConfig).getOrElse { currentBot.copy(isRunning = true) }
@@ -3003,7 +3046,21 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
    */
   fun confirmLiveStop(choice: LiveStopChoice) {
     _uiState.update { it.copy(pendingBotToggleTarget = null) }
+    val execConfig = _uiState.value.executionConfig
+    if (execConfig.isVpsCloud && choice != LiveStopChoice.EMERGENCY_SELL) {
+      emergencyStopVpsBot(
+        reason = if (choice == LiveStopChoice.CANCEL_PENDING) {
+          "Live Stop VPS: antrean & entry dihentikan oleh pengguna"
+        } else {
+          "Live Stop VPS: dijeda & posisi tetap ditahan"
+        },
+      )
+      return
+    }
     if (choice == LiveStopChoice.EMERGENCY_SELL) {
+      if (execConfig.isVpsCloud) {
+        emergencyStopVpsBot(reason = "Emergency Stop VPS sebelum evaluasi jual darurat")
+      }
       emergencySellAllLivePositions()
       return
     }
@@ -3422,41 +3479,18 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
   }
 
   fun stopBotFromUserAction() {
+    val execConfig = _uiState.value.executionConfig
+    if (execConfig.isVpsCloud) {
+      emergencyStopVpsBot("Bot dihentikan oleh pengguna")
+      return
+    }
     viewModelScope.launch {
       botMutationMutex.withLock {
         val currentBot = _uiState.value.botState
-        val execConfig = _uiState.value.executionConfig
         if (!currentBot.isRunning) {
           val hasLive = currentBot.openPositions.any { it.isLiveOrder }
           if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
             BotTradingForegroundService.stop(getApplication())
-          }
-          return@withLock
-        }
-        if (execConfig.isVpsCloud) {
-          val hasLive = currentBot.openPositions.any { it.isLiveOrder }
-          if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
-            BotTradingForegroundService.stop(getApplication())
-          }
-          hybridBotRouter.vpsRepository.stopBot(
-            currentState = currentBot,
-            reason = "Bot dihentikan oleh pengguna",
-            config = execConfig,
-          ).onSuccess { updated ->
-            _uiState.update {
-              it.copy(
-                botState = updated,
-                vpsConnectionError = null,
-                snackbarMessage = "Bot VPS 24/7 dihentikan oleh pengguna",
-              )
-            }
-          }.onFailure { err ->
-            _uiState.update {
-              it.copy(
-                vpsConnectionError = err.localizedMessage,
-                snackbarMessage = err.localizedMessage ?: "Gagal menghentikan bot di VPS",
-              )
-            }
           }
           return@withLock
         }
@@ -3485,6 +3519,48 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
           it.copy(
             botState = updated,
             snackbarMessage = "Bot dihentikan oleh pengguna",
+          )
+        }
+      }
+    }
+  }
+
+  fun emergencyStopVpsBot(
+    reason: String = "Emergency Stop VPS aktif: entry baru & Safety Order dihentikan",
+  ) {
+    viewModelScope.launch {
+      val snapshot = _uiState.value
+      val currentBot = snapshot.botState
+      val execConfig = snapshot.executionConfig
+      if (!execConfig.isVpsCloud) return@launch
+      val hasLive = currentBot.openPositions.any { it.isLiveOrder }
+      if (ExecutionEngineMode.shouldStopForegroundServiceForVps(hasLive)) {
+        BotTradingForegroundService.stop(getApplication())
+      }
+      hybridBotRouter.vpsRepository.emergencyStopBot(
+        currentState = currentBot,
+        reason = reason,
+        config = execConfig,
+      ).onSuccess { updated ->
+        val meta = hybridBotRouter.vpsRepository.lastRuntimeMetadata
+        _uiState.update {
+          it.copy(
+            botState = updated,
+            vpsConnectionError = null,
+            vpsRuntimeMode = meta.runtimeMode ?: it.vpsRuntimeMode,
+            vpsRuntimeModeReason = meta.runtimeModeReason ?: it.vpsRuntimeModeReason,
+            vpsExchangeConnectionStatus = meta.exchangeConnectionStatus.ifEmpty { it.vpsExchangeConnectionStatus },
+            vpsPendingOrdersCount = meta.pendingOrdersCount,
+            vpsLastContextMessage = meta.lastContextMessage ?: it.vpsLastContextMessage,
+            snackbarMessage = "Emergency Stop VPS aktif — entry baru & Safety Order dihentikan",
+          )
+        }
+      }.onFailure { err ->
+        val msg = err.localizedMessage ?: "Gagal mengirim Emergency Stop ke server VPS"
+        _uiState.update {
+          it.copy(
+            vpsConnectionError = msg,
+            snackbarMessage = msg,
           )
         }
       }

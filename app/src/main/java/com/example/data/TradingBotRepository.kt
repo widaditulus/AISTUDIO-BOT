@@ -8,6 +8,7 @@ import com.example.data.network.RetrofitClient
 import com.example.data.network.VpsBotConfigDto
 import com.example.data.network.VpsBotStartRequest
 import com.example.data.network.VpsBotStopRequest
+import com.example.data.network.VpsExchangeStatusDto
 import com.example.data.network.VpsResetSimulationRequest
 import com.example.data.network.VpsStateDto
 import com.example.data.network.VpsWalletsDto
@@ -54,6 +55,19 @@ data class TradingBotSyncSnapshot(
   val candles: List<OhlcvCandle> = emptyList(),
   val structural4h: Structural4hSnapshot? = null,
   val syncedAtMillis: Long = System.currentTimeMillis(),
+  val vpsRuntimeMode: String? = null,
+  val vpsRuntimeModeReason: String? = null,
+  val exchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
+  val pendingOrdersCount: Int = 0,
+  val lastContextMessage: String? = null,
+)
+
+data class VpsRuntimeMetadata(
+  val runtimeMode: String? = null,
+  val runtimeModeReason: String? = null,
+  val exchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
+  val pendingOrdersCount: Int = 0,
+  val lastContextMessage: String? = null,
 )
 
 interface TradingBotRepository {
@@ -177,6 +191,21 @@ class VpsBotRepository(
   private val retrofitClient: RetrofitClient = RetrofitClient(),
 ) : TradingBotRepository {
   override val mode: ExecutionEngineMode = ExecutionEngineMode.VPS_CLOUD
+
+  @Volatile
+  var lastRuntimeMetadata: VpsRuntimeMetadata = VpsRuntimeMetadata()
+    private set
+
+  private fun recordRuntimeMetadata(dto: VpsStateDto?) {
+    if (dto == null) return
+    lastRuntimeMetadata = VpsRuntimeMetadata(
+      runtimeMode = dto.vpsRuntimeMode?.takeIf { it.isNotBlank() } ?: lastRuntimeMetadata.runtimeMode,
+      runtimeModeReason = dto.vpsRuntimeModeReason?.takeIf { it.isNotBlank() } ?: lastRuntimeMetadata.runtimeModeReason,
+      exchangeConnectionStatus = dto.exchangeConnectionStatus ?: lastRuntimeMetadata.exchangeConnectionStatus,
+      pendingOrdersCount = dto.pendingOrdersCount ?: lastRuntimeMetadata.pendingOrdersCount,
+      lastContextMessage = dto.lastMarketContextMessage?.takeIf { it.isNotBlank() } ?: lastRuntimeMetadata.lastContextMessage,
+    )
+  }
 
   override suspend fun testVpsConnection(config: ExecutionEngineConfig): VpsConnectionTestResult {
     val rawUrl = config.vpsBaseUrl.trim()
@@ -360,6 +389,7 @@ class VpsBotRepository(
         )
       }
 
+      recordRuntimeMetadata(dto)
       val snapshot = TradingBotSyncSnapshot(
         sourceMode = ExecutionEngineMode.VPS_CLOUD,
         botState = mappedBot,
@@ -376,6 +406,11 @@ class VpsBotRepository(
         candles = candles,
         structural4h = mappedStructural4h,
         syncedAtMillis = dto.timestampMs ?: System.currentTimeMillis(),
+        vpsRuntimeMode = dto.vpsRuntimeMode,
+        vpsRuntimeModeReason = dto.vpsRuntimeModeReason,
+        exchangeConnectionStatus = dto.exchangeConnectionStatus.orEmpty(),
+        pendingOrdersCount = (dto.pendingOrdersCount ?: 0).coerceAtLeast(0),
+        lastContextMessage = dto.lastMarketContextMessage,
       )
       Result.success(snapshot)
     } catch (err: CancellationException) {
@@ -405,6 +440,7 @@ class VpsBotRepository(
         return Result.failure(IOException(formatHttpFailureMessage(resp.code(), resp.message())))
       }
       val body = resp.body()
+      recordRuntimeMetadata(body?.state)
       val remoteState = body?.state?.let { mapDtoToBotState(it, currentState) }
       val nextState = (remoteState ?: currentState).copy(
         isRunning = body?.botRunning ?: body?.isRunning ?: true,
@@ -432,6 +468,40 @@ class VpsBotRepository(
         return Result.failure(IOException(formatHttpFailureMessage(resp.code(), resp.message())))
       }
       val body = resp.body()
+      recordRuntimeMetadata(body?.state)
+      val remoteState = body?.state?.let { mapDtoToBotState(it, currentState) }
+      val nextState = (remoteState ?: currentState).copy(
+        isRunning = body?.botRunning ?: body?.isRunning ?: false,
+      )
+      quantPulseRepository.saveBotState(nextState)
+      Result.success(nextState)
+    } catch (err: CancellationException) {
+      throw err
+    } catch (err: Exception) {
+      Result.failure(IOException(formatExceptionMessage(err), err))
+    }
+  }
+
+  suspend fun emergencyStopBot(
+    currentState: BotState,
+    reason: String,
+    config: ExecutionEngineConfig,
+  ): Result<BotState> {
+    val normalizedUrl = config.normalizedBaseUrlOrNull()
+      ?: return Result.failure(IllegalStateException("URL Server VPS belum dikonfigurasi."))
+    return try {
+      val api = retrofitClient.getService(normalizedUrl, config.vpsApiToken)
+      val primaryResp = withVpsBackoff { api.emergencyStopBot(VpsBotStopRequest(reason = reason)) }
+      val resp = if (primaryResp.code() == 404) {
+        withVpsBackoff { api.stopBot(VpsBotStopRequest(reason = reason)) }
+      } else {
+        primaryResp
+      }
+      if (!resp.isSuccessful) {
+        return Result.failure(IOException(formatHttpFailureMessage(resp.code(), resp.message())))
+      }
+      val body = resp.body()
+      recordRuntimeMetadata(body?.state)
       val remoteState = body?.state?.let { mapDtoToBotState(it, currentState) }
       val nextState = (remoteState ?: currentState).copy(
         isRunning = body?.botRunning ?: body?.isRunning ?: false,

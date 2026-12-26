@@ -195,6 +195,14 @@ data class VpsCandleDto(
   val volume: Double? = null,
 )
 
+data class VpsExchangeStatusDto(
+  val exchange: String? = null,
+  val configured: Boolean? = null,
+  @Json(name = "circuit_open") val circuitOpen: Boolean? = null,
+  @Json(name = "consecutive_failures") val consecutiveFailures: Int? = null,
+  @Json(name = "last_error") val lastError: String? = null,
+)
+
 data class VpsStateDto(
   val status: String? = null,
   @Json(name = "timestamp_ms") val timestampMs: Long? = null,
@@ -213,6 +221,11 @@ data class VpsStateDto(
   @Json(name = "bot_running") val botRunning: Boolean? = null,
   @Json(name = "is_running") val isRunning: Boolean? = null,
   @Json(name = "execution_mode") val executionMode: String? = null,
+  @Json(name = "vps_runtime_mode") val vpsRuntimeMode: String? = null,
+  @Json(name = "vps_runtime_mode_reason") val vpsRuntimeModeReason: String? = null,
+  @Json(name = "exchange_connection_status") val exchangeConnectionStatus: Map<String, VpsExchangeStatusDto>? = null,
+  @Json(name = "pending_orders_count") val pendingOrdersCount: Int? = null,
+  @Json(name = "last_market_context_message") val lastMarketContextMessage: String? = null,
   val wallets: VpsWalletsDto? = null,
   val stats: VpsPortfolioStatsDto? = null,
   @Json(name = "live_stats") val liveStats: VpsPortfolioStatsDto? = null,
@@ -269,6 +282,9 @@ interface VpsBotApiService {
 
   @POST("api/bot/stop")
   suspend fun stopBot(@Body request: VpsBotStopRequest = VpsBotStopRequest()): Response<VpsCommandResponseDto>
+
+  @POST("api/bot/emergency-stop")
+  suspend fun emergencyStopBot(@Body request: VpsBotStopRequest = VpsBotStopRequest()): Response<VpsCommandResponseDto>
 
   @POST("api/simulation/reset")
   suspend fun resetSimulation(

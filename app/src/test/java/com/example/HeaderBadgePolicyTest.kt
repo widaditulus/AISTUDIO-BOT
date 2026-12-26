@@ -109,4 +109,62 @@ class HeaderBadgePolicyTest {
       ),
     )
   }
+
+  @Test
+  fun vpsRuntimeModesDisplayAccurateBadgeAndStatusLabels() {
+    val paperBadge = HeaderBadgePolicy.engineBadge(
+      isVpsCloud = true,
+      isBotRunning = true,
+      isVpsConnected = true,
+      vpsRuntimeMode = "paper_full",
+    )
+    assertEquals("VPS · Eksekusi Penuh (Paper)", paperBadge.label)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_CONNECTED, paperBadge.tone)
+    assertTrue(paperBadge.isPulsing)
+    assertEquals(
+      "Eksekusi Penuh (Paper)",
+      HeaderBadgePolicy.vpsRuntimeModeDisplayLabel("paper_full", isVpsConnected = true),
+    )
+
+    val liveBadge = HeaderBadgePolicy.engineBadge(
+      isVpsCloud = true,
+      isBotRunning = true,
+      isVpsConnected = true,
+      vpsRuntimeMode = "live_full",
+    )
+    assertEquals("VPS · Eksekusi Penuh (Live VPS)", liveBadge.label)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_CONNECTED, liveBadge.tone)
+    assertTrue(liveBadge.isPulsing)
+    assertEquals(
+      "Eksekusi Penuh (Live VPS)",
+      HeaderBadgePolicy.vpsRuntimeModeDisplayLabel("live_full", isVpsConnected = true),
+    )
+
+    val blockedBadge = HeaderBadgePolicy.engineBadge(
+      isVpsCloud = true,
+      isBotRunning = false,
+      isVpsConnected = true,
+      vpsRuntimeMode = "live_blocked_no_credentials",
+    )
+    assertEquals("VPS · Pemantauan Saja", blockedBadge.label)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_CONNECTED, blockedBadge.tone)
+    assertEquals(
+      "Pemantauan Saja",
+      HeaderBadgePolicy.vpsRuntimeModeDisplayLabel("live_blocked_no_credentials", isVpsConnected = true),
+    )
+
+    val disconnectedBadge = HeaderBadgePolicy.engineBadge(
+      isVpsCloud = true,
+      isBotRunning = true,
+      isVpsConnected = false,
+      vpsRuntimeMode = "live_full",
+    )
+    assertEquals("VPS · Terputus", disconnectedBadge.label)
+    assertEquals(com.example.ui.components.EngineBadgeTone.VPS_DISCONNECTED, disconnectedBadge.tone)
+    assertFalse(disconnectedBadge.isPulsing)
+    assertEquals(
+      "VPS Terputus",
+      HeaderBadgePolicy.vpsRuntimeModeDisplayLabel("live_full", isVpsConnected = false),
+    )
+  }
 }

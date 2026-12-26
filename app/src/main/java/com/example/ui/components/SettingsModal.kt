@@ -108,6 +108,7 @@ import com.example.data.local.ExecutionEngineConfig
 import com.example.data.local.ExecutionEngineMode
 import com.example.data.local.VpsConnectionStatus
 import com.example.data.local.VpsConnectionTestResult
+import com.example.data.network.VpsExchangeStatusDto
 import com.example.model.AlertSoundProfile
 import com.example.model.AppSettings
 import com.example.model.BotConfig
@@ -201,6 +202,9 @@ fun SettingsModalSheet(
   hasActiveLiveSpotPositions: Boolean = false,
   vpsLastSyncedMillis: Long = 0L,
   vpsConnectionError: String? = null,
+  vpsRuntimeMode: String = "unknown",
+  vpsRuntimeModeReason: String = "",
+  vpsExchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
 ) {
   val context = LocalContext.current
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -511,6 +515,9 @@ fun SettingsModalSheet(
             hasActiveLiveSpotPositions = hasActiveLiveSpotPositions,
             vpsLastSyncedMillis = vpsLastSyncedMillis,
             vpsConnectionError = vpsConnectionError,
+            vpsRuntimeMode = vpsRuntimeMode,
+            vpsRuntimeModeReason = vpsRuntimeModeReason,
+            vpsExchangeConnectionStatus = vpsExchangeConnectionStatus,
             onSelectExecutionMode = { mode ->
               if (mode != ExecutionEngineMode.VPS_CLOUD || ExecutionEngineMode.canSwitchToVpsCloud(hasActiveLiveSpotPositions)) {
                 selectedExecutionMode = mode
@@ -1008,6 +1015,9 @@ private fun SettingsExchangeApiTabContent(
   hasActiveLiveSpotPositions: Boolean = false,
   vpsLastSyncedMillis: Long = 0L,
   vpsConnectionError: String? = null,
+  vpsRuntimeMode: String = "unknown",
+  vpsRuntimeModeReason: String = "",
+  vpsExchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
   onSelectExecutionMode: (ExecutionEngineMode) -> Unit,
   onVpsUrlChange: (String) -> Unit,
   onApiTokenChange: (String) -> Unit,
@@ -1091,7 +1101,7 @@ private fun SettingsExchangeApiTabContent(
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       Text("Mode Mesin Bot (Execution Engine)", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
-      Text("Pilih eksekusi lokal di HP atau Mode VPS (Pemantauan Saja — tanpa eksekusi live).", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+      Text("Pilih eksekusi lokal di HP atau server VPS 24/7 (Paper penuh, Live Spot bila kredensial env VPS aktif, atau Pemantauan Saja).", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
 
       ExecutionEngineMode.entries.forEach { mode ->
         val isSelected = selectedExecutionMode == mode
@@ -1313,6 +1323,91 @@ private fun SettingsExchangeApiTabContent(
                 style = MaterialTheme.typography.bodySmall,
                 color = TextPrimary,
               )
+            }
+          }
+          val isVpsProvenOk = effectiveStatus == VpsConnectionStatus.CONNECTED
+          val runtimeDisplayLabel = HeaderBadgePolicy.vpsRuntimeModeDisplayLabel(
+            vpsRuntimeMode = vpsRuntimeMode,
+            isVpsConnected = isVpsProvenOk,
+          )
+          val runtimeAccent = when {
+            !isVpsProvenOk -> BearishRose
+            vpsRuntimeMode == "live_full" -> BullishEmerald
+            vpsRuntimeMode == "paper_full" -> Ema21Cyan
+            else -> AmberSignal
+          }
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(8.dp))
+              .background(runtimeAccent.copy(alpha = 0.10f))
+              .border(1.dp, runtimeAccent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+              .padding(horizontal = 10.dp, vertical = 8.dp)
+              .testTag("vps_runtime_status_card"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "Status Eksekusi VPS",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+              )
+              Text(
+                text = runtimeDisplayLabel,
+                style = MonoTabularStyle.copy(fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                color = runtimeAccent,
+              )
+            }
+            if (vpsRuntimeMode == "live_blocked_no_credentials" || !isVpsProvenOk) {
+              val warnText = if (!isVpsProvenOk) {
+                "Peringatan: VPS belum terhubung; eksekusi live VPS tidak aktif."
+              } else {
+                "Peringatan: ${vpsRuntimeModeReason.ifBlank { "Eksekusi Live VPS diblokir (kredensial env atau ENABLE_LIVE_VPS_EXECUTION belum aktif)." }}"
+              }
+              Text(
+                text = warnText,
+                style = MaterialTheme.typography.labelSmall,
+                color = AmberSignal,
+              )
+            } else if (vpsRuntimeModeReason.isNotBlank()) {
+              Text(
+                text = vpsRuntimeModeReason,
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary,
+              )
+            }
+            if (vpsExchangeConnectionStatus.isNotEmpty()) {
+              HorizontalDivider(color = BorderSubtle)
+              Exchange.entries.forEach { ex ->
+                val exStatus = vpsExchangeConnectionStatus[ex.displayName.uppercase()]
+                  ?: vpsExchangeConnectionStatus[ex.id.uppercase()]
+                  ?: vpsExchangeConnectionStatus[ex.name]
+                if (exStatus != null) {
+                  val configured = exStatus.configured == true
+                  val circuitOpen = exStatus.circuitOpen == true
+                  val exColor = when {
+                    circuitOpen -> BearishRose
+                    configured -> BullishEmerald
+                    else -> TextMuted
+                  }
+                  val exText = when {
+                    circuitOpen -> "Circuit Terbuka (${exStatus.consecutiveFailures ?: 0}x)"
+                    configured -> "Env API Siap"
+                    else -> "Env API Belum Ada"
+                  }
+                  Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                  ) {
+                    Text(ex.displayName, style = MaterialTheme.typography.labelSmall, color = TextPrimary)
+                    Text(exText, style = MonoTabularStyle.copy(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold), color = exColor)
+                  }
+                }
+              }
             }
           }
         }
