@@ -238,6 +238,7 @@ data class VpsStateDto(
   val candles: List<VpsCandleDto>? = null,
   @Json(name = "structural_4h") val structural4h: VpsStructural4hDto? = null,
   @Json(name = "no_loss_sell_invariant_active") val noLossSellInvariantActive: Boolean? = null,
+  @Json(name = "decision_reasons_by_pair") val decisionReasonsByPair: Map<String, Map<String, Any>>? = null,
   val message: String? = null,
 )
 

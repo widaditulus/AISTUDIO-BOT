@@ -2340,6 +2340,7 @@ class VpsBotRuntime:
         # Strictly in-memory observability ring buffer for skipped/blocked decisions.
         # MUST NOT be persisted to SQLite, last_market_context, or Neon snapshots.
         self._decision_reasons: List[Dict[str, Any]] = []
+        self._decision_reasons_by_pair: Dict[str, Dict[str, Any]] = {}
         self._restore_from_store()
 
     def _log_decision_reason(
@@ -2359,10 +2360,17 @@ class VpsBotRuntime:
             "code": str(code or ""),
             "reason": safe_reason,
         }
+        pair_upper = str(pair or "").upper()
         with self._lock:
             self._decision_reasons.append(entry)
             if len(self._decision_reasons) > 200:
                 del self._decision_reasons[:-200]
+            if pair_upper:
+                self._decision_reasons_by_pair[pair_upper] = {
+                    "reason": f"{code}: {safe_reason}" if code else safe_reason,
+                    "code": str(code or ""),
+                    "updated_at_ms": entry["timestamp_ms"],
+                }
         safe_line = redact_secrets(
             f"BOT_DECISION [{entry['exchange']} {entry['pair']}] {entry['code']}: {safe_reason}"
         )
@@ -5010,6 +5018,7 @@ class VpsBotRuntime:
                 "tier_alarms": list(self.last_alarms[-20:]),
                 "heartbeat_error_count": self.heartbeat_error_count,
                 "last_heartbeat_error": redact_secrets(self.last_heartbeat_error),
+                "decision_reasons_by_pair": {k: dict(v) for k, v in self._decision_reasons_by_pair.items()},
                 "message": vps_mode_reason if vps_mode == "live_blocked_no_credentials" else "VPS Profit-Only Guard (NO_LOSS_SELL) aktif",
             }
             if self.last_market_context:

@@ -61,6 +61,7 @@ data class TradingBotSyncSnapshot(
   val exchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
   val pendingOrdersCount: Int = 0,
   val lastContextMessage: String? = null,
+  val decisionReasonsByPair: Map<String, Map<String, Any>> = emptyMap(),
 )
 
 data class VpsRuntimeMetadata(
@@ -435,6 +436,7 @@ class VpsBotRepository(
         exchangeConnectionStatus = dto.exchangeConnectionStatus.orEmpty(),
         pendingOrdersCount = (dto.pendingOrdersCount ?: 0).coerceAtLeast(0),
         lastContextMessage = dto.lastMarketContextMessage,
+        decisionReasonsByPair = dto.decisionReasonsByPair.orEmpty(),
       )
       Result.success(snapshot)
     } catch (err: CancellationException) {

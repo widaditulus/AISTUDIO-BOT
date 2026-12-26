@@ -239,6 +239,7 @@ data class QuantPulseUiState(
   val vpsExchangeConnectionStatus: Map<String, VpsExchangeStatusDto> = emptyMap(),
   val vpsPendingOrdersCount: Int = 0,
   val vpsLastContextMessage: String = "",
+  val vpsDecisionReasonsByPair: Map<String, Map<String, Any>> = emptyMap(),
   val fullMarketScanByExchange: Map<Exchange, FullMarketScanSnapshot> = emptyMap(),
   val isScanningFullMarket: Boolean = false,
   val orchestratorDecision: OrchestrationDecision = OrchestrationDecision(),
@@ -2018,6 +2019,7 @@ class QuantPulseViewModel(application: Application) : AndroidViewModel(applicati
             vpsExchangeConnectionStatus = sync.exchangeConnectionStatus.ifEmpty { cur.vpsExchangeConnectionStatus },
             vpsPendingOrdersCount = sync.pendingOrdersCount,
             vpsLastContextMessage = sync.lastContextMessage ?: cur.vpsLastContextMessage,
+            vpsDecisionReasonsByPair = sync.decisionReasonsByPair.ifEmpty { cur.vpsDecisionReasonsByPair },
             vpsTestResult = if (cur.vpsTestResult.status != VpsConnectionStatus.TESTING) {
               VpsConnectionTestResult(
                 status = VpsConnectionStatus.CONNECTED,
