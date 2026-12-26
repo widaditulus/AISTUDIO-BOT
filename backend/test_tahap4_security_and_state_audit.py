@@ -473,12 +473,13 @@ class TestTahap4SecurityAndStateAudit(unittest.TestCase):
                 )
             self.assertEqual(unauth_ctx.exception.status_code, 401)
 
-            # Error detail from /api/state must redact secrets
-            with mock.patch.object(
-                api_mod._VPS_RUNTIME,
-                "snapshot_state",
-                side_effect=ValueError(f"bad state secret={fake_sec} pw={fake_db_pw}"),
-            ):
+            # Error detail from /api/state must redact secrets without touching DB/DNS or _LazyVpsRuntime internals
+            fake_runtime = types.SimpleNamespace(
+                snapshot_state=mock.MagicMock(
+                    side_effect=ValueError(f"bad state secret={fake_sec} pw={fake_db_pw}")
+                )
+            )
+            with mock.patch.object(api_mod, "_VPS_RUNTIME", fake_runtime):
                 with self.assertRaises(api_mod.HTTPException) as err_ctx:
                     asyncio.run(
                         route_map["/api/state"](
