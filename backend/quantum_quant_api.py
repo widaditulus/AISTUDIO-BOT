@@ -1948,6 +1948,8 @@ class VpsBotRuntime:
         self._store = VpsStateStore(db_path=db_path)
         self._pg_store = pg_store if pg_store is not None else PostgresStateStore(database_url=database_url)
         self._pg_state_seq = 0
+        self._lease_key = "vps-primary"
+        self._lease_owner_id = f"vps-rt-{os.getpid()}-{id(self)}-{time.time_ns()}"
         self._adapters: Dict[str, ExchangeAdapter] = (
             dict(adapters) if adapters is not None else build_exchange_adapters()
         )
@@ -2579,6 +2581,28 @@ class VpsBotRuntime:
         if sell_qty <= 0.0:
             return pre_gate
 
+        sell_submitting = {
+            "client_order_id": sell_cid,
+            "cycle_id": cycle_id,
+            "exchange": staged_check.exchange,
+            "pair": pair_name,
+            "side": "SELL",
+            "order_type": "MARKET",
+            "tranche_number": staged_check.active_tranches,
+            "price": eff_bid,
+            "quantity": sell_qty,
+            "allocated_capital_quote": 0.0,
+            "status": "SUBMITTING",
+            "exchange_order_id": "",
+            "execution_mode": "live_spot",
+            "reason": trigger_reason,
+            "payload": {"trigger_reason": trigger_reason},
+            "created_at_ms": int(now_ms if now_ms is not None else time.time() * 1000),
+        }
+        committed, _pg_failed = self._commit_submitting_pending_or_abort(sell_submitting)
+        if not committed:
+            return pre_gate
+
         res = adapter.place_spot_order(
             pair=pair_name,
             side="SELL",
@@ -2597,38 +2621,39 @@ class VpsBotRuntime:
                 trigger_reason=trigger_reason,
                 now_ms=now_ms,
                 idempotency=(sell_cid, cycle_id, staged_check.exchange, pair_name, "SELL", staged_check.active_tranches),
+                delete_pending_id=sell_cid,
             )
         if res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
             self._record_pending_order_atomic(
-                {
-                    "client_order_id": sell_cid,
-                    "cycle_id": cycle_id,
-                    "exchange": staged_check.exchange,
-                    "pair": pair_name,
-                    "side": "SELL",
-                    "order_type": res.order_type,
-                    "tranche_number": staged_check.active_tranches,
-                    "price": eff_bid,
-                    "quantity": sell_qty,
-                    "allocated_capital_quote": 0.0,
-                    "status": res.status,
-                    "exchange_order_id": res.order_id,
-                    "execution_mode": "live_spot",
-                    "reason": trigger_reason,
-                    "payload": {"trigger_reason": trigger_reason},
-                    "created_at_ms": int(now_ms if now_ms is not None else time.time() * 1000),
-                }
+                dict(
+                    sell_submitting,
+                    order_type=res.order_type,
+                    status=res.status,
+                    exchange_order_id=res.order_id,
+                )
+            )
+        elif float(res.filled_qty or 0.0) > 0.0:
+            self._record_pending_order_atomic(
+                dict(
+                    sell_submitting,
+                    order_type=res.order_type,
+                    status="PARTIALLY_FILLED",
+                    exchange_order_id=res.order_id,
+                    filled_qty=float(res.filled_qty),
+                )
             )
         else:
             with self._lock:
-                self._record_log(
+                log_e = self._build_log_entry(
                     staged_check.exchange,
                     pair_name,
                     "LIVE_SELL_REJECTED",
                     redact_secrets(res.message or res.outcome),
                     eff_bid,
                     "WARNING",
+                    is_live_order=True,
                 )
+                self._remove_pending_order_locked(sell_cid, log_entry=log_e)
             self._sync_pg_if_changed()
         return pre_gate
 
@@ -2849,6 +2874,57 @@ class VpsBotRuntime:
                 self.execution_logs = ([log_entry] + self.execution_logs)[:60]
         self._sync_pg_if_changed()
 
+    def _commit_submitting_pending_or_abort(self, order: Dict[str, Any]) -> Tuple[bool, bool]:
+        """
+        Commit-Before-Order barrier for live Spot execution.
+        Returns `(committed, pg_write_failed)`:
+        - Claims the pending slot under `self._lock` (stopping concurrent local threads).
+        - Persists `SUBMITTING` to SQLite AND Neon PostgreSQL with leader lease + fencing token.
+        - Rolls back local `SUBMITTING` and aborts POST fail-closed if lease or Neon write fails.
+        """
+        clean = dict(order)
+        clean["status"] = "SUBMITTING"
+        clean["execution_mode"] = "live_spot"
+        clean["reason"] = redact_secrets(str(clean.get("reason") or ""))
+        cid = str(clean.get("client_order_id") or "").strip()
+        if not cid:
+            return False, False
+
+        with self._lock:
+            if self._store.has_idempotency_key(cid) or cid in self.pending_exchange_orders:
+                return False, False
+            self._store.commit_atomic(
+                execution_mode="live_spot",
+                upsert_pending=clean,
+            )
+            self.pending_exchange_orders[cid] = clean
+            snap, seq = self._build_pg_snapshot_locked() if self._pg_store.is_enabled else ({}, 0)
+
+        if not self._pg_store.is_enabled:
+            return True, False
+
+        lease_ok, tok = self._pg_store.acquire_leader_lease(self._lease_key, self._lease_owner_id)
+        saved = False
+        if lease_ok and tok > 0:
+            saved = self._pg_store.save_state_with_fencing_token(
+                snap,
+                self._lease_key,
+                self._lease_owner_id,
+                tok,
+                seq=seq,
+            )
+        if not saved:
+            with self._lock:
+                self._remove_pending_order_locked(cid)
+            self._log_decision_reason(
+                str(clean.get("exchange") or ""),
+                str(clean.get("pair") or ""),
+                "LIVE_ORDER_ABORT_PERSIST_FAILED",
+                f"Abort POST {cid}: lease_ok={lease_ok}, pg_saved={saved}",
+            )
+            return False, True
+        return True, False
+
     def _update_cycle_monitoring_atomic(
         self,
         cycle_id: str,
@@ -3005,13 +3081,15 @@ class VpsBotRuntime:
                 continue
 
             st = str(status_res.status or "").upper()
-            if st == "FILLED":
+            filled_qty_val = float(status_res.filled_qty or 0.0)
+            is_partial_canceled = st in ("CANCELED", "REJECTED") and filled_qty_val > 0.0
+            if st == "FILLED" or is_partial_canceled:
                 side = str(p_order.get("side") or "BUY").upper()
                 t_num = int(p_order.get("tranche_number") or 1)
                 cyc_id = str(p_order.get("cycle_id") or "")
                 fill_px = float(status_res.avg_fill_price or p_order.get("price") or 0.0)
                 if fill_px <= 0.0:
-                    self._log_decision_reason(ex, pr, "RECONCILE_ZERO_FILL_PRICE", f"Order {cid_order} FILLED dengan fill_px<=0", now_ms=now_ms)
+                    self._log_decision_reason(ex, pr, "RECONCILE_ZERO_FILL_PRICE", f"Order {cid_order} {st} dengan fill_px<=0", now_ms=now_ms)
                     continue
                 payload = p_order.get("payload") if isinstance(p_order.get("payload"), dict) else {}
                 if side == "BUY" and t_num == 1:
@@ -3022,7 +3100,7 @@ class VpsBotRuntime:
                         total_allocated_pair_capital=float(p_order.get("allocated_capital_quote") or 0.0),
                         fill_price=fill_px,
                         indodax_fee_mode=str(self.config.get("indodax_fee_mode") or "STANDARD_PPN_PPH"),
-                        reason=str(p_order.get("reason") or "Live VPS Tranche 1 Reconciled"),
+                        reason=str(p_order.get("reason") or ("Live VPS Tranche 1 Partial Fill" if is_partial_canceled else "Live VPS Tranche 1 Reconciled")),
                         now_ms=now_ms,
                         idempotency_key=cid_order,
                         market_regime=payload.get("market_regime"),
@@ -3030,7 +3108,7 @@ class VpsBotRuntime:
                         has_15m_60m_bullish_reversal=bool(payload.get("has_15m_60m_bullish_reversal", False)),
                         delete_pending_id=cid_order,
                         skip_wallet_check=True,
-                        actual_coin_qty=status_res.filled_qty if status_res.filled_qty > 0 else None,
+                        actual_coin_qty=filled_qty_val if filled_qty_val > 0 else None,
                         actual_fee_base=status_res.fee_base if status_res.fee_base > 0 else None,
                         actual_fee_quote=status_res.fee_quote if status_res.fee_quote > 0 else None,
                     )
@@ -3043,11 +3121,19 @@ class VpsBotRuntime:
                         idempotency_key=cid_order,
                         delete_pending_id=cid_order,
                         skip_wallet_check=True,
-                        actual_coin_qty=status_res.filled_qty if status_res.filled_qty > 0 else None,
+                        actual_coin_qty=filled_qty_val if filled_qty_val > 0 else None,
                         actual_fee_base=status_res.fee_base if status_res.fee_base > 0 else None,
                         actual_fee_quote=status_res.fee_quote if status_res.fee_quote > 0 else None,
                     )
                 elif side == "SELL":
+                    if is_partial_canceled:
+                        updated = dict(p_order)
+                        updated["status"] = "PARTIALLY_FILLED"
+                        updated["filled_qty"] = filled_qty_val
+                        if status_res.order_id:
+                            updated["exchange_order_id"] = status_res.order_id
+                        self._record_pending_order_atomic(updated)
+                        continue
                     try:
                         self.process_tick_or_attempt_sell_atomic(
                             cycle_id=cyc_id,
@@ -3102,12 +3188,14 @@ class VpsBotRuntime:
         3. Evaluates NO_LOSS_SELL / trailing exit & Smart Recovery Safety Orders on open cycles.
         4. Evaluates new Tranche 1 Sniper entries across active_pairs respecting regime/exposure/daily-loss gates.
         """
+        skip_trailing_sync = False
         try:
-            self._run_background_tick_impl(now_ms=now_ms)
+            skip_trailing_sync = bool(self._run_background_tick_impl(now_ms=now_ms))
         finally:
-            self._sync_pg_if_changed()
+            if not skip_trailing_sync:
+                self._sync_pg_if_changed()
 
-    def _run_background_tick_impl(self, now_ms: Optional[int] = None) -> None:
+    def _run_background_tick_impl(self, now_ms: Optional[int] = None) -> bool:
         ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
         with self._lock:
             target_ex = str(self.config.get("target_exchange") or "INDODAX").upper()
@@ -3120,7 +3208,7 @@ class VpsBotRuntime:
             if vps_mode == "live_blocked_no_credentials":
                 self.last_market_context["message"] = vps_mode_msg
             if not self.bot_running:
-                return
+                return False
             cfg = copy.deepcopy(self.config)
             active_pairs = [str(p).strip().upper() for p in (cfg.get("active_pairs") or []) if str(p).strip()]
             open_snapshot = [(c.cycle_id, c.exchange.upper(), c.pair.upper()) for c in self.cycles.values() if not c.closed]
@@ -3192,11 +3280,12 @@ class VpsBotRuntime:
             market_ctx = copy.deepcopy(self.last_market_context)
             struct_4h_snap = copy.deepcopy(self.last_structural_4h)
 
+        pg_write_failed = False
         # Step 3: Evaluate open cycles (Sell Gate + Recovery Safety Orders)
         for cid in open_ids:
             with self._lock:
                 if not self.bot_running:
-                    return
+                    return pg_write_failed
                 cyc = self.cycles.get(cid)
                 if cyc is None or cyc.closed:
                     continue
@@ -3247,6 +3336,29 @@ class VpsBotRuntime:
                     with self._lock:
                         already_sent = self._store.has_idempotency_key(sell_cid) or (sell_cid in self.pending_exchange_orders)
                     if adapter is not None and sell_qty > 0 and not already_sent:
+                        sell_submitting = {
+                            "client_order_id": sell_cid,
+                            "cycle_id": cid,
+                            "exchange": staged_cyc.exchange,
+                            "pair": staged_cyc.pair,
+                            "side": "SELL",
+                            "order_type": "MARKET",
+                            "tranche_number": staged_cyc.active_tranches,
+                            "price": bid,
+                            "quantity": sell_qty,
+                            "allocated_capital_quote": 0.0,
+                            "status": "SUBMITTING",
+                            "exchange_order_id": "",
+                            "execution_mode": "live_spot",
+                            "reason": dry_dec.action_code,
+                            "payload": {"trigger_reason": dry_dec.action_code},
+                            "created_at_ms": ts_ms,
+                        }
+                        committed, failed = self._commit_submitting_pending_or_abort(sell_submitting)
+                        if not committed:
+                            if failed:
+                                pg_write_failed = True
+                            continue
                         res = adapter.place_spot_order(
                             pair=staged_cyc.pair,
                             side="SELL",
@@ -3265,37 +3377,49 @@ class VpsBotRuntime:
                                 trigger_reason=dry_dec.action_code,
                                 now_ms=ts_ms,
                                 idempotency=(sell_cid, cid, staged_cyc.exchange, staged_cyc.pair, "SELL", staged_cyc.active_tranches),
+                                delete_pending_id=sell_cid,
                             )
                             continue
                         if res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                             self._record_pending_order_atomic(
-                                {
-                                    "client_order_id": sell_cid,
-                                    "cycle_id": cid,
-                                    "exchange": staged_cyc.exchange,
-                                    "pair": staged_cyc.pair,
-                                    "side": "SELL",
-                                    "order_type": res.order_type,
-                                    "tranche_number": staged_cyc.active_tranches,
-                                    "price": bid,
-                                    "quantity": sell_qty,
-                                    "allocated_capital_quote": 0.0,
-                                    "status": res.status,
-                                    "exchange_order_id": res.order_id,
-                                    "execution_mode": "live_spot",
-                                    "reason": dry_dec.action_code,
-                                    "payload": {"trigger_reason": dry_dec.action_code},
-                                    "created_at_ms": ts_ms,
-                                }
+                                dict(
+                                    sell_submitting,
+                                    order_type=res.order_type,
+                                    status=res.status,
+                                    exchange_order_id=res.order_id,
+                                )
                             )
                             continue
+                        if float(res.filled_qty or 0.0) > 0.0:
+                            self._record_pending_order_atomic(
+                                dict(
+                                    sell_submitting,
+                                    order_type=res.order_type,
+                                    status="PARTIALLY_FILLED",
+                                    exchange_order_id=res.order_id,
+                                    filled_qty=float(res.filled_qty),
+                                )
+                            )
+                            continue
+                        with self._lock:
+                            log_e = self._build_log_entry(
+                                staged_cyc.exchange,
+                                staged_cyc.pair,
+                                "LIVE_SELL_REJECTED",
+                                redact_secrets(res.message or res.outcome),
+                                bid,
+                                "WARNING",
+                                is_live_order=True,
+                            )
+                            self._remove_pending_order_locked(sell_cid, log_entry=log_e)
+                        continue
                 else:
                     self._update_cycle_monitoring_atomic(cid, cur_px, bid, dry_dec)
 
             # Evaluate Safety Order if cycle still open & < 4 tranches
             with self._lock:
                 if not self.bot_running:
-                    return
+                    return pg_write_failed
                 cyc_after = self.cycles.get(cid)
                 if cyc_after is None or cyc_after.closed or cyc_after.active_tranches >= 4:
                     continue
@@ -3355,6 +3479,29 @@ class VpsBotRuntime:
                         now_ms=ts_ms,
                     )
                     continue
+                so_submitting = {
+                    "client_order_id": so_cid,
+                    "cycle_id": cid,
+                    "exchange": cyc_snap.exchange,
+                    "pair": cyc_snap.pair,
+                    "side": "BUY",
+                    "order_type": "MARKET",
+                    "tranche_number": so_dec.next_tranche_number,
+                    "price": buy_px,
+                    "quantity": qty_f,
+                    "allocated_capital_quote": so_dec.safety_order_capital_quote,
+                    "status": "SUBMITTING",
+                    "exchange_order_id": "",
+                    "execution_mode": "live_spot",
+                    "reason": so_dec.reason,
+                    "payload": {},
+                    "created_at_ms": ts_ms,
+                }
+                committed, failed = self._commit_submitting_pending_or_abort(so_submitting)
+                if not committed:
+                    if failed:
+                        pg_write_failed = True
+                    continue
                 res = adapter.place_spot_order(
                     pair=cyc_snap.pair,
                     side="BUY",
@@ -3364,7 +3511,8 @@ class VpsBotRuntime:
                     client_order_id=so_cid,
                     post_only=False,
                 )
-                if res.status == "FILLED":
+                filled_so_qty = float(res.filled_qty or 0.0)
+                if res.status == "FILLED" or (res.status in ("CANCELED", "REJECTED") and filled_so_qty > 0.0):
                     fill_px = res.avg_fill_price if res.avg_fill_price > 0 else buy_px
                     self.deploy_safety_order_atomic(
                         cycle_id=cid,
@@ -3372,40 +3520,42 @@ class VpsBotRuntime:
                         reason=so_dec.reason,
                         now_ms=ts_ms,
                         idempotency_key=so_cid,
-                        actual_coin_qty=res.filled_qty if res.filled_qty > 0 else None,
+                        delete_pending_id=so_cid,
+                        skip_wallet_check=(res.status in ("CANCELED", "REJECTED")),
+                        actual_coin_qty=filled_so_qty if filled_so_qty > 0 else None,
                         actual_fee_base=res.fee_base if res.fee_base > 0 else None,
                         actual_fee_quote=res.fee_quote if res.fee_quote > 0 else None,
                     )
                 elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                     self._record_pending_order_atomic(
-                        {
-                            "client_order_id": so_cid,
-                            "cycle_id": cid,
-                            "exchange": cyc_snap.exchange,
-                            "pair": cyc_snap.pair,
-                            "side": "BUY",
-                            "order_type": res.order_type,
-                            "tranche_number": so_dec.next_tranche_number,
-                            "price": buy_px,
-                            "quantity": qty_f,
-                            "allocated_capital_quote": so_dec.safety_order_capital_quote,
-                            "status": res.status,
-                            "exchange_order_id": res.order_id,
-                            "execution_mode": "live_spot",
-                            "reason": so_dec.reason,
-                            "payload": {},
-                            "created_at_ms": ts_ms,
-                        }
+                        dict(
+                            so_submitting,
+                            order_type=res.order_type,
+                            status=res.status,
+                            exchange_order_id=res.order_id,
+                        )
                     )
+                else:
+                    with self._lock:
+                        log_e = self._build_log_entry(
+                            cyc_snap.exchange,
+                            cyc_snap.pair,
+                            "LIVE_SO_REJECTED",
+                            redact_secrets(res.message or res.outcome),
+                            buy_px,
+                            "WARNING",
+                            is_live_order=True,
+                        )
+                        self._remove_pending_order_locked(so_cid, log_entry=log_e)
 
         # Step 4: Evaluate new Sniper Entry (Tranche 1 ~20% slot budget) across active_pairs
         if vps_mode not in ("paper_full", "live_full"):
-            return
+            return pg_write_failed
 
         for pair in active_pairs:
             with self._lock:
                 if not self.bot_running:
-                    return
+                    return pg_write_failed
                 if self._has_pending_order(target_ex, pair, "BUY"):
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_PENDING_BUY", "Pending BUY order masih aktif", now_ms=ts_ms)
                     continue
@@ -3521,6 +3671,33 @@ class VpsBotRuntime:
                 if qty_f <= 0.0:
                     self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_QTY_ZERO", f"qty <= 0 setelah step_size {prec.step_size}", now_ms=ts_ms)
                     continue
+                t1_submitting = {
+                    "client_order_id": t1_cid,
+                    "cycle_id": cycle_id,
+                    "exchange": target_ex,
+                    "pair": pair,
+                    "side": "BUY",
+                    "order_type": "MARKET",
+                    "tranche_number": 1,
+                    "price": entry_px,
+                    "quantity": qty_f,
+                    "allocated_capital_quote": total_pair_cap,
+                    "status": "SUBMITTING",
+                    "exchange_order_id": "",
+                    "execution_mode": "live_spot",
+                    "reason": "Auto VPS Live Entry Tranche 1",
+                    "payload": {
+                        "market_regime": sig_ctx["market_regime"],
+                        "structural_4h_classification": sig_ctx["structural_4h_classification"],
+                        "has_15m_60m_bullish_reversal": sig_ctx["has_15m_60m_bullish_reversal"],
+                    },
+                    "created_at_ms": ts_ms,
+                }
+                committed, failed = self._commit_submitting_pending_or_abort(t1_submitting)
+                if not committed:
+                    if failed:
+                        pg_write_failed = True
+                    continue
                 res = adapter.place_spot_order(
                     pair=pair,
                     side="BUY",
@@ -3530,7 +3707,8 @@ class VpsBotRuntime:
                     client_order_id=t1_cid,
                     post_only=False,
                 )
-                if res.status == "FILLED":
+                filled_t1_qty = float(res.filled_qty or 0.0)
+                if res.status == "FILLED" or (res.status in ("CANCELED", "REJECTED") and filled_t1_qty > 0.0):
                     fill_px = res.avg_fill_price if res.avg_fill_price > 0 else entry_px
                     self.open_cycle_tranche1_atomic(
                         cycle_id=cycle_id,
@@ -3539,51 +3717,40 @@ class VpsBotRuntime:
                         total_allocated_pair_capital=total_pair_cap,
                         fill_price=fill_px,
                         indodax_fee_mode=str(cfg.get("indodax_fee_mode") or "STANDARD_PPN_PPH"),
-                        reason="Auto VPS Live Entry Tranche 1",
+                        reason="Auto VPS Live Entry Tranche 1 Partial Fill" if res.status in ("CANCELED", "REJECTED") else "Auto VPS Live Entry Tranche 1",
                         now_ms=ts_ms,
                         idempotency_key=t1_cid,
                         market_regime=sig_ctx["market_regime"],
                         structural_4h_classification=sig_ctx["structural_4h_classification"],
                         has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
-                        actual_coin_qty=res.filled_qty if res.filled_qty > 0 else None,
+                        delete_pending_id=t1_cid,
+                        skip_wallet_check=(res.status in ("CANCELED", "REJECTED")),
+                        actual_coin_qty=filled_t1_qty if filled_t1_qty > 0 else None,
                         actual_fee_base=res.fee_base if res.fee_base > 0 else None,
                         actual_fee_quote=res.fee_quote if res.fee_quote > 0 else None,
                     )
                 elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                     self._record_pending_order_atomic(
-                        {
-                            "client_order_id": t1_cid,
-                            "cycle_id": cycle_id,
-                            "exchange": target_ex,
-                            "pair": pair,
-                            "side": "BUY",
-                            "order_type": res.order_type,
-                            "tranche_number": 1,
-                            "price": entry_px,
-                            "quantity": qty_f,
-                            "allocated_capital_quote": total_pair_cap,
-                            "status": res.status,
-                            "exchange_order_id": res.order_id,
-                            "execution_mode": "live_spot",
-                            "reason": "Auto VPS Live Entry Tranche 1",
-                            "payload": {
-                                "market_regime": sig_ctx["market_regime"],
-                                "structural_4h_classification": sig_ctx["structural_4h_classification"],
-                                "has_15m_60m_bullish_reversal": sig_ctx["has_15m_60m_bullish_reversal"],
-                            },
-                            "created_at_ms": ts_ms,
-                        }
+                        dict(
+                            t1_submitting,
+                            order_type=res.order_type,
+                            status=res.status,
+                            exchange_order_id=res.order_id,
+                        )
                     )
                 else:
                     with self._lock:
-                        self._record_log(
+                        log_e = self._build_log_entry(
                             target_ex,
                             pair,
                             "LIVE_ENTRY_REJECTED",
                             redact_secrets(res.message or res.outcome),
                             entry_px,
                             "WARNING",
+                            is_live_order=True,
                         )
+                        self._remove_pending_order_locked(t1_cid, log_entry=log_e)
+        return pg_write_failed
 
     def start_bot_atomic(self, payload: Dict[str, Any]) -> None:
         with self._lock:

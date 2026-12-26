@@ -143,6 +143,8 @@ def _make_mock_pg_store() -> mock.MagicMock:
     m.is_enabled = True
     m.load_state_result.return_value = LoadResult(status="NOT_FOUND")
     m.save_state_if_changed.return_value = False
+    m.acquire_leader_lease.return_value = (True, 1)
+    m.save_state_with_fencing_token.return_value = True
     return m
 
 

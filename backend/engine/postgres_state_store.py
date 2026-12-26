@@ -233,6 +233,11 @@ class PostgresStateStore:
         self._last_saved_digest: Optional[str] = None
         self._last_seq_written: int = -1
         self._write_blocked_due_to_error = False
+        self._read_error_pending = False
+
+    @property
+    def is_write_blocked(self) -> bool:
+        return bool(self._write_blocked_due_to_error or self._read_error_pending)
 
     @property
     def is_enabled(self) -> bool:
@@ -287,7 +292,9 @@ class PostgresStateStore:
                             cur.execute(_SELECT_STATE_SQL, (self.state_key,))
                             row = cur.fetchone()
                         conn.commit()
-                    self._write_blocked_due_to_error = False
+                    with self._state_lock:
+                        self._write_blocked_due_to_error = False
+                        self._read_error_pending = False
                     if not row:
                         return LoadResult(status="NOT_FOUND", payload=None)
                     raw_payload = row[0] if isinstance(row, (tuple, list)) else row.get("payload") if isinstance(row, dict) else row
@@ -305,6 +312,7 @@ class PostgresStateStore:
 
         with self._state_lock:
             self._write_blocked_due_to_error = True
+            self._read_error_pending = True
         return LoadResult(status="ERROR", error=last_err or "Unknown connection failure")
 
     def load_state(self) -> Optional[Dict[str, Any]]:
@@ -362,7 +370,7 @@ class PostgresStateStore:
             return False
 
         with self._state_lock:
-            if self._write_blocked_due_to_error:
+            if self._read_error_pending:
                 return False
 
         canonical = canonicalize_state_payload(payload)
@@ -376,7 +384,7 @@ class PostgresStateStore:
                     with conn.cursor() as cur:
                         cur.execute(
                             "SELECT owner_id, fencing_token, (expires_at < NOW()) AS expired "
-                            "FROM leader_lease WHERE lease_key = %s;",
+                            "FROM leader_lease WHERE lease_key = %s FOR UPDATE;",
                             (lease_key,),
                         )
                         lease_row = cur.fetchone()
@@ -400,6 +408,7 @@ class PostgresStateStore:
                         cur.execute(_UPSERT_STATE_SQL, (self.state_key, serialized_json))
                     conn.commit()
                 with self._state_lock:
+                    self._write_blocked_due_to_error = False
                     self._last_saved_digest = digest
                     if seq is not None and seq > self._last_seq_written:
                         self._last_seq_written = seq
@@ -409,6 +418,8 @@ class PostgresStateStore:
                     "PostgreSQL save_state_with_fencing_token failed: %s",
                     redact_database_error(f"{type(exc).__name__}: {exc}", self._database_url),
                 )
+                with self._state_lock:
+                    self._write_blocked_due_to_error = True
                 return False
 
     def mark_synced(self, payload: Dict[str, Any], seq: Optional[int] = None) -> None:
@@ -434,28 +445,30 @@ class PostgresStateStore:
             return False
 
         with self._state_lock:
-            if self._write_blocked_due_to_error:
+            if self._read_error_pending:
                 return False
 
         canonical = canonicalize_state_payload(payload)
         digest = compute_state_digest(canonical)
 
         with self._state_lock:
-            if seq is not None and seq < self._last_seq_written:
-                return False
-            if self._last_saved_digest == digest:
-                return False
+            if not self._write_blocked_due_to_error:
+                if seq is not None and seq < self._last_seq_written:
+                    return False
+                if self._last_saved_digest == digest:
+                    return False
 
         serialized_json = json.dumps(canonical, sort_keys=True, ensure_ascii=False)
 
         with self._io_lock:
             with self._state_lock:
-                if self._write_blocked_due_to_error:
+                if self._read_error_pending:
                     return False
-                if seq is not None and seq < self._last_seq_written:
-                    return False
-                if self._last_saved_digest == digest:
-                    return False
+                if not self._write_blocked_due_to_error:
+                    if seq is not None and seq < self._last_seq_written:
+                        return False
+                    if self._last_saved_digest == digest:
+                        return False
 
             try:
                 with self._connect() as conn:
@@ -464,6 +477,7 @@ class PostgresStateStore:
                         cur.execute(_UPSERT_STATE_SQL, (self.state_key, serialized_json))
                     conn.commit()
                 with self._state_lock:
+                    self._write_blocked_due_to_error = False
                     self._last_saved_digest = digest
                     if seq is not None and seq > self._last_seq_written:
                         self._last_seq_written = seq
