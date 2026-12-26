@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import kotlinx.coroutines.delay
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -535,24 +534,7 @@ fun BotTradingScreen(
             else -> AmberSignal
           }
           val activePairs = botState.config.activePairs.ifEmpty { listOf(botMonitorPair) }
-          var rollIndex by remember(activePairs) { mutableStateOf(0) }
-          LaunchedEffect(activePairs) {
-            while (true) {
-              delay(3000L)
-              if (activePairs.isNotEmpty()) {
-                rollIndex = (rollIndex + 1) % activePairs.size
-              }
-            }
-          }
-          val rollingPair = activePairs.toList().getOrNull(rollIndex % maxOf(1, activePairs.size)) ?: botMonitorPair
-          val pairDecisionData = uiState.vpsDecisionReasonsByPair[rollingPair]
-          val pairReasonRaw = pairDecisionData?.get("reason") as? String ?: uiState.vpsLastContextMessage
-          val rollingStatusText = if (pairReasonRaw.isNotBlank()) {
-            VpsStatusFormatter.formatDecisionReason(pairReasonRaw)
-          } else {
-            "Memantau kondisi pasar"
-          }
-
+          val displaySubtitle = "Memantau ${activePairs.size} pair aktif"
           val bannerStatus = VpsStatusFormatter.formatBanner(
             vpsRuntimeMode = uiState.vpsRuntimeMode,
             isVpsConnected = isVpsConnected,
@@ -564,10 +546,14 @@ fun BotTradingScreen(
             activePairFallback = botMonitorPair,
             isBotRunning = botState.isRunning,
           )
-          val displaySubtitle = if (activePairs.size > 1) {
-            "$rollingPair • Rotasi (${rollIndex + 1}/${activePairs.size})"
-          } else {
-            rollingPair
+          val pairDecisionData = uiState.vpsDecisionReasonsByPair[botMonitorPair]
+          val pairReasonRaw = (pairDecisionData?.get("reason") as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?: uiState.vpsLastContextMessage
+          val statusText = when {
+            !isVpsConnected || isBlocked || uiState.vpsPendingOrdersCount > 0 -> bannerStatus.statusText
+            pairReasonRaw.isNotBlank() -> VpsStatusFormatter.formatDecisionReason(pairReasonRaw)
+            else -> bannerStatus.statusText
           }
           Column(
             modifier = Modifier
@@ -638,7 +624,7 @@ fun BotTradingScreen(
               }
             }
             Text(
-              text = if (activePairs.size > 1) "Status ($rollingPair): $rollingStatusText" else "Status: $rollingStatusText",
+              text = "Status: $statusText",
               modifier = Modifier
                 .fillMaxWidth()
                 .testTag("vps_runtime_status_text"),
