@@ -34,7 +34,7 @@ class _MockCursor:
     def execute(self, sql: str, params: Optional[Tuple[Any, ...]] = None) -> None:
         normalized = " ".join(sql.split()).upper()
         self._db["executed_sql"].append(normalized)
-        if normalized.startswith("CREATE TABLE IF NOT EXISTS BOT_STATE_STORE"):
+        if normalized.startswith("CREATE TABLE IF NOT EXISTS"):
             self._db["table_created"] = True
             self._last_row = None
         elif normalized.startswith("SELECT PAYLOAD FROM BOT_STATE_STORE"):
@@ -50,6 +50,8 @@ class _MockCursor:
             self._db["rows"][str(key)] = str(payload_json)
             self._db["upsert_count"] += 1
             self._last_row = None
+        elif normalized.startswith("INSERT INTO LEADER_LEASE"):
+            self._last_row = (1, "bot-instance-1")
         else:
             raise AssertionError(f"Unexpected SQL: {sql}")
 

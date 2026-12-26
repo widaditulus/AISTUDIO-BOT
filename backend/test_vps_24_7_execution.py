@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from typing import Any, Dict, List, Optional, Tuple
 from urllib import parse as urllib_parse
 
@@ -15,6 +16,7 @@ from backend.engine.exchange_adapters import (
     build_exchange_adapters,
     redact_secrets,
 )
+from backend.engine.postgres_state_store import LoadResult
 from backend.quantum_quant_api import VpsBotRuntime
 
 
@@ -157,14 +159,28 @@ class Vps247ExecutionTests(unittest.TestCase):
             finally:
                 rt._store.close()
 
-        # Also fail-closed when flag is true but exchange API credentials are empty
+        # Also fail-closed when flag is true but DATABASE_URL is empty
         os.environ[ENV_ENABLE_LIVE_VPS] = "true"
+        os.environ["DATABASE_URL"] = ""
+        os.environ["BINANCE_API_KEY"] = "key"
+        os.environ["BINANCE_API_SECRET"] = "secret"
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "fail_closed_db.db")
+            with self.assertRaises(RuntimeError):
+                VpsBotRuntime(db_path=db_path, database_url="")
+
+        # Fail-closed when flag is true and DATABASE_URL is set but exchange API credentials are empty
+        os.environ[ENV_ENABLE_LIVE_VPS] = "true"
+        os.environ["DATABASE_URL"] = "postgresql://test:test@localhost/test"
         os.environ["BINANCE_API_KEY"] = ""
         os.environ["BINANCE_API_SECRET"] = ""
         transport2 = _FakeBinanceTransport()
+        mock_pg_disabled = mock.MagicMock()
+        mock_pg_disabled.is_enabled = True
+        mock_pg_disabled.load_state_result.return_value = LoadResult(status="NOT_FOUND")
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "fail_closed_keys.db")
-            rt = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport2))
+            rt = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport2), pg_store=mock_pg_disabled)
             try:
                 rt.start_bot_atomic(
                     {
@@ -189,14 +205,18 @@ class Vps247ExecutionTests(unittest.TestCase):
 
     def test_live_order_idempotency_and_reconciliation_after_timeout_and_restart(self) -> None:
         os.environ[ENV_ENABLE_LIVE_VPS] = "true"
+        os.environ["DATABASE_URL"] = "postgresql://test:test@localhost/test"
         os.environ["BINANCE_API_KEY"] = "test-bn-api-key-9988"
         os.environ["BINANCE_API_SECRET"] = "test-bn-api-secret-7766"
         transport = _FakeBinanceTransport()
         transport.order_post_mode = "TIMEOUT"
+        mock_pg_disabled = mock.MagicMock()
+        mock_pg_disabled.is_enabled = True
+        mock_pg_disabled.load_state_result.return_value = LoadResult(status="NOT_FOUND")
 
         with tempfile.TemporaryDirectory() as tmp:
             db_path = os.path.join(tmp, "live_reconcile.db")
-            rt = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport))
+            rt = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport), pg_store=mock_pg_disabled)
             try:
                 rt.start_bot_atomic(
                     {
@@ -224,7 +244,7 @@ class Vps247ExecutionTests(unittest.TestCase):
             # Simulated VPS restart: re-open from SQLite WAL with same db_path
             transport.reconcile_status = "FILLED"
             transport.reconcile_fill_price = 50_000.0
-            rt2 = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport))
+            rt2 = VpsBotRuntime(db_path=db_path, adapters=build_exchange_adapters(transport=transport), pg_store=mock_pg_disabled)
             try:
                 self.assertEqual(len(rt2.pending_exchange_orders), 1)
                 rt2.last_market_context["market_regime"] = "STRONG_BULLISH"

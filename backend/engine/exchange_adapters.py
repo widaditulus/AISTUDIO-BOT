@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import base64
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_DOWN
 import hashlib
 import hmac
 import json
@@ -112,6 +113,76 @@ class LiveCredentialsMissingError(ExchangeAdapterError):
     """Raised fail-closed when live execution is requested without env credentials."""
 
 
+ALLOWED_EXCHANGE_HOSTS = frozenset(
+    {
+        "api.binance.com",
+        "api1.binance.com",
+        "api2.binance.com",
+        "api3.binance.com",
+        "api.huobi.pro",
+        "indodax.com",
+    }
+)
+
+FORBIDDEN_TRADE_ONLY_TOKENS: Tuple[str, ...] = (
+    "withdraw",
+    "transfer",
+    "sub-account",
+    "subaccount",
+    "internal",
+    "universal",
+    "deposit",
+    "margin/borrow",
+    "futures",
+    "loan",
+    "giftcard",
+    "pay/",
+    "convert/send",
+)
+
+ALLOWED_INDODAX_METHODS = frozenset(
+    {
+        "getInfo",
+        "trade",
+        "getOrder",
+        "getOrderByClientOrderId",
+        "cancelOrder",
+        "cancelByClientOrderId",
+    }
+)
+
+
+def assert_trade_only_request(method: str, url: str, body: Optional[bytes] = None) -> None:
+    """
+    TradeOnlySecurityGuard parity with Android LiveSpotTradingClient.kt.
+    Blocks non-allowlisted hosts, forbidden withdraw/transfer/margin/futures tokens,
+    and non-allowlisted Indodax private API methods before any HTTP transport runs.
+    """
+    parsed = urllib_parse.urlsplit(str(url or ""))
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() != "https" or host not in ALLOWED_EXCHANGE_HOSTS:
+        raise ExchangeAdapterError(
+            f"TradeOnlySecurityGuard memblokir host/scheme tidak diizinkan: {parsed.scheme}://{host}"
+        )
+    body_text = ""
+    if body:
+        body_text = body.decode("utf-8", errors="ignore")
+    path_and_query = f"{parsed.path}?{parsed.query}".lower()
+    body_lower = body_text.lower()
+    for token in FORBIDDEN_TRADE_ONLY_TOKENS:
+        if token in path_and_query or token in body_lower:
+            raise ExchangeAdapterError(
+                f"TradeOnlySecurityGuard memblokir endpoint/parameter terlarang: {token}"
+            )
+    if host == "indodax.com" and parsed.path.rstrip("/") == "/tapi" and body_text:
+        qs = urllib_parse.parse_qs(body_text, keep_blank_values=False)
+        for m in qs.get("method", []):
+            if m not in ALLOWED_INDODAX_METHODS:
+                raise ExchangeAdapterError(
+                    f"TradeOnlySecurityGuard memblokir method Indodax tidak diizinkan: {m}"
+                )
+
+
 @dataclass
 class TickerQuote:
     exchange: str
@@ -144,8 +215,17 @@ class OrderExecutionResult:
     filled_qty: float = 0.0
     avg_fill_price: float = 0.0
     fee_quote: float = 0.0
+    fee_base: float = 0.0
+    fee_asset: str = ""
     message: str = ""
     timestamp_ms: int = 0
+
+    @property
+    def effective_qty(self) -> float:
+        """Effective net coin quantity acquired after deducting base-asset fee on BUY."""
+        if self.side.upper() == "BUY" and self.fee_base > 0:
+            return max(0.0, self.filled_qty - self.fee_base)
+        return self.filled_qty
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -160,6 +240,8 @@ class OrderExecutionResult:
             "filled_qty": self.filled_qty,
             "avg_fill_price": self.avg_fill_price,
             "fee_quote": self.fee_quote,
+            "fee_base": self.fee_base,
+            "fee_asset": self.fee_asset,
             "message": redact_secrets(self.message),
             "timestamp_ms": self.timestamp_ms,
         }
@@ -272,6 +354,7 @@ class ExchangeHttpClient:
         retry_on_error: bool = True,
         extra_secrets: Optional[List[str]] = None,
     ) -> Any:
+        assert_trade_only_request(method, url, body)
         if not self.breaker.allow_request():
             raise CircuitBreakerOpenError(
                 f"{self.exchange_name} circuit breaker aktif sementara setelah error beruntun."
@@ -314,7 +397,7 @@ class ExchangeHttpClient:
             except json.JSONDecodeError as exc:
                 safe_msg = redact_secrets(f"{self.exchange_name} respons JSON tidak valid.", extra_secrets)
                 self.breaker.record_failure(safe_msg)
-                raise ExchangeAdapterError(safe_msg, status_code=status, ambiguous=not retry_on_error) from exc
+                raise ExchangeAdapterError(safe_msg, status_code=status, ambiguous=True) from exc
 
             self.breaker.record_success()
             return parsed
@@ -405,6 +488,25 @@ class ExchangeAdapter(ABC):
     ) -> OrderExecutionResult:
         raise NotImplementedError
 
+    def fetch_trading_rules(self, pair: str) -> Any:
+        """
+        Fetches dynamic trading rules (`tick_size`, `step_size`, `min_notional`).
+        Fail-closed: defaults to conservative static ExchangePrecisionSpec.
+        """
+        from .profit_guard_executor import ProfitGuardExecutor
+
+        return ProfitGuardExecutor.precision_spec_for(self.exchange_name, pair)
+
+
+def _positive_decimal_or_none(value: Any) -> Optional[Decimal]:
+    try:
+        d = Decimal(str(value))
+    except Exception:  # noqa: BLE001
+        return None
+    if not d.is_finite() or d <= Decimal("0"):
+        return None
+    return d.normalize() if d == d.to_integral() else d
+
 
 def _validate_spot_order_args(pair: str, side: str, order_type: str, quantity: float, client_order_id: str) -> Tuple[str, str, str]:
     pr = pair.strip().upper()
@@ -421,6 +523,64 @@ def _validate_spot_order_args(pair: str, side: str, order_type: str, quantity: f
     if not client_order_id or not client_order_id.strip():
         raise ValueError("client_order_id deterministik wajib diisi.")
     return pr, sd, ot
+
+
+def _preflight_spot_order(
+    exchange_name: str,
+    pair: str,
+    side: str,
+    order_type: str,
+    quantity: float,
+    price: Optional[float],
+    client_order_id: str,
+) -> Tuple[Optional[OrderExecutionResult], Decimal, Optional[Decimal]]:
+    from .profit_guard_executor import ProfitGuardExecutor
+
+    pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+    prec = ProfitGuardExecutor.precision_spec_for(exchange_name, pr)
+    qty_d = prec.quantize_qty_down(Decimal(str(quantity)))
+    if qty_d <= Decimal("0"):
+        return (
+            OrderExecutionResult(
+                exchange=exchange_name,
+                pair=pr,
+                side=sd,
+                order_type=ot,
+                status="REJECTED",
+                outcome="REJECTED",
+                client_order_id=client_order_id,
+                message=f"Order quantity {quantity} is zero after step_size ({prec.step_size}) quantization.",
+                timestamp_ms=int(time.time() * 1000),
+            ),
+            qty_d,
+            None,
+        )
+
+    price_d: Optional[Decimal] = None
+    if price is not None and price > 0:
+        price_d = prec.quantize_price_down(Decimal(str(price)))
+
+    # Fail-closed min_notional verification
+    if price_d is not None and price_d > Decimal("0"):
+        notional = qty_d * price_d
+        if notional < prec.min_notional:
+            return (
+                OrderExecutionResult(
+                    exchange=exchange_name,
+                    pair=pr,
+                    side=sd,
+                    order_type=ot,
+                    status="REJECTED",
+                    outcome="REJECTED",
+                    client_order_id=client_order_id,
+                    message=f"Order notional {notional} is below exchange min_notional ({prec.min_notional}).",
+                    timestamp_ms=int(time.time() * 1000),
+                ),
+                qty_d,
+                price_d,
+            )
+
+    return None, qty_d, price_d
 
 
 class IndodaxAdapter(ExchangeAdapter):
@@ -501,6 +661,12 @@ class IndodaxAdapter(ExchangeAdapter):
         client_order_id: str,
         post_only: bool = False,
     ) -> OrderExecutionResult:
+        rejected_res, qty_d, price_d = _preflight_spot_order(
+            self.exchange_name, pair, side, order_type, quantity, price, client_order_id
+        )
+        if rejected_res is not None:
+            return rejected_res
+
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
         base, quote = pr.split("/", 1)
         sym = f"{base.lower()}_{quote.lower()}"
@@ -511,17 +677,15 @@ class IndodaxAdapter(ExchangeAdapter):
             "order_type": "market" if (ot == "MARKET" or not MAKER_FIRST_LIVE_GATE_ENABLED and not post_only and ot == "MARKET") else "limit",
         }
         if params["order_type"] == "limit":
-            if price is None or price <= 0:
+            if price_d is None or price_d <= Decimal("0"):
                 raise ValueError("Harga LIMIT wajib > 0.")
-            params["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
-        if sd == "BUY":
-            params[base.lower()] = f"{quantity:.8f}".rstrip("0").rstrip(".")
-        else:
-            params[base.lower()] = f"{quantity:.8f}".rstrip("0").rstrip(".")
+            params["price"] = str(price_d)
+        params[base.lower()] = str(qty_d)
         try:
             ret = self._private_post("trade", params, retry_on_error=False)
             order_id = str(ret.get("order_id") or "")
             filled = float(ret.get(f"receive_{base.lower()}" if sd == "BUY" else f"sold_{base.lower()}") or 0.0)
+            fee_val = float(ret.get("fee") or 0.0)
             return OrderExecutionResult(
                 exchange=self.exchange_name,
                 pair=pr,
@@ -532,7 +696,8 @@ class IndodaxAdapter(ExchangeAdapter):
                 order_id=order_id,
                 client_order_id=client_order_id,
                 filled_qty=filled,
-                avg_fill_price=float(price or 0.0),
+                avg_fill_price=float(price_d if price_d is not None else (price or 0.0)),
+                fee_quote=fee_val,
                 timestamp_ms=int(time.time() * 1000),
             )
         except ExchangeAdapterError as exc:
@@ -565,7 +730,7 @@ class IndodaxAdapter(ExchangeAdapter):
         pr = pair.strip().upper()
         params: Dict[str, Any] = {"pair": self._symbol(pr)}
         if order_id:
-            params["order_id"] = order_id
+            params["order_id"] = str(order_id)
         elif client_order_id:
             params["client_order_id"] = client_order_id[:32]
         else:
@@ -573,20 +738,67 @@ class IndodaxAdapter(ExchangeAdapter):
         ret = self._private_post("getOrder", params, retry_on_error=True)
         order = ret.get("order") or {}
         raw_status = str(order.get("status") or "").lower()
-        status_map = {"open": "NEW", "filled": "FILLED", "cancelled": "CANCELED", "canceled": "CANCELED"}
+        status_map = {
+            "open": "NEW",
+            "filled": "FILLED",
+            "cancelled": "CANCELED",
+            "canceled": "CANCELED",
+            "partial-filled": "PARTIALLY_FILLED",
+            "partially-filled": "PARTIALLY_FILLED",
+            "partially_filled": "PARTIALLY_FILLED",
+            "partial": "PARTIALLY_FILLED",
+        }
+        base = pr.split("/", 1)[0].lower()
+        order_qty = float(order.get(f"order_{base}") or order.get("order_qty") or 0.0)
+        remain_qty = float(order.get(f"remain_{base}") or order.get("remain_qty") or 0.0)
+        if order_qty > 0 and remain_qty >= 0:
+            filled = max(0.0, order_qty - remain_qty)
+        else:
+            filled = float(order.get("filled") or 0.0)
+        if raw_status == "filled" and filled == 0.0 and order_qty > 0:
+            filled = order_qty
+
+        norm_status = status_map.get(raw_status, "AMBIGUOUS")
+        if norm_status == "NEW" and filled > 0 and order_qty > 0 and filled < order_qty:
+            norm_status = "PARTIALLY_FILLED"
+
         return OrderExecutionResult(
             exchange=self.exchange_name,
             pair=pr,
             side=str(order.get("type") or "").upper(),
             order_type="LIMIT",
-            status=status_map.get(raw_status, "AMBIGUOUS"),
+            status=norm_status,
             outcome="ACCEPTED",
             order_id=str(order.get("order_id") or order_id),
             client_order_id=str(order.get("client_order_id") or client_order_id),
-            filled_qty=float(order.get("order_qty") or order.get("filled") or 0.0) if raw_status == "filled" else 0.0,
+            filled_qty=filled,
             avg_fill_price=float(order.get("price") or 0.0),
+            fee_quote=float(order.get("fee") or 0.0),
             timestamp_ms=int(time.time() * 1000),
         )
+
+    def fetch_trading_rules(self, pair: str) -> Any:
+        from .profit_guard_executor import ExchangePrecisionSpec, ProfitGuardExecutor
+
+        pr = pair.strip().upper()
+        fallback = ProfitGuardExecutor.precision_spec_for(self.exchange_name, pr)
+        target_id = self._symbol(pr).replace("_", "")
+        try:
+            data = self.http.request_json("GET", f"{self.PUBLIC_BASE}/pairs", retry_on_error=True)
+            if not isinstance(data, list):
+                return fallback
+            row = next((r for r in data if isinstance(r, dict) and str(r.get("id") or "").lower() == target_id), None)
+            if not row:
+                return fallback
+            price_prec = row.get("price_precision")
+            tick = _positive_decimal_or_none(Decimal(10) ** (-int(price_prec))) if isinstance(price_prec, int) and price_prec >= 0 else None
+            min_notional = _positive_decimal_or_none(row.get("trade_min_traded_currency"))
+            if tick is None or min_notional is None:
+                return fallback
+            return ExchangePrecisionSpec(self.exchange_name, pr, tick, fallback.step_size, max(min_notional, Decimal("0.01")))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Indodax fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
+            return fallback
 
     def cancel_order(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
         pr = pair.strip().upper()
@@ -680,18 +892,25 @@ class BinanceAdapter(ExchangeAdapter):
         client_order_id: str,
         post_only: bool = False,
     ) -> OrderExecutionResult:
+        rejected_res, qty_d, price_d = _preflight_spot_order(
+            self.exchange_name, pair, side, order_type, quantity, price, client_order_id
+        )
+        if rejected_res is not None:
+            return rejected_res
+
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        base, quote = pr.split("/", 1)
         params: Dict[str, Any] = {
             "symbol": self._symbol(pr),
             "side": sd,
             "type": "LIMIT_MAKER" if (ot == "LIMIT" and post_only) else ot,
-            "quantity": f"{quantity:.8f}".rstrip("0").rstrip("."),
+            "quantity": str(qty_d),
             "newClientOrderId": client_order_id[:36],
         }
         if ot == "LIMIT":
-            if price is None or price <= 0:
+            if price_d is None or price_d <= Decimal("0"):
                 raise ValueError("Harga LIMIT wajib > 0.")
-            params["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
+            params["price"] = str(price_d)
             if not post_only:
                 params["timeInForce"] = "GTC"
         try:
@@ -699,6 +918,20 @@ class BinanceAdapter(ExchangeAdapter):
             executed = float((data or {}).get("executedQty") or 0.0)
             cumm = float((data or {}).get("cummulativeQuoteQty") or 0.0)
             avg_px = (cumm / executed) if (executed > 0 and cumm > 0) else float((data or {}).get("price") or price or 0.0)
+
+            fee_base = 0.0
+            fee_quote = 0.0
+            fee_asset_found = ""
+            for f in (data or {}).get("fills") or []:
+                comm = float(f.get("commission") or 0.0)
+                asset = str(f.get("commissionAsset") or "").upper()
+                if asset:
+                    fee_asset_found = asset
+                if asset == base.upper():
+                    fee_base += comm
+                elif asset == quote.upper():
+                    fee_quote += comm
+
             return OrderExecutionResult(
                 exchange=self.exchange_name,
                 pair=pr,
@@ -710,6 +943,9 @@ class BinanceAdapter(ExchangeAdapter):
                 client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
                 filled_qty=executed,
                 avg_fill_price=avg_px,
+                fee_quote=fee_quote,
+                fee_base=fee_base,
+                fee_asset=fee_asset_found,
                 timestamp_ms=int(time.time() * 1000),
             )
         except ExchangeAdapterError as exc:
@@ -785,6 +1021,30 @@ class BinanceAdapter(ExchangeAdapter):
             client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
             timestamp_ms=int(time.time() * 1000),
         )
+
+    def fetch_trading_rules(self, pair: str) -> Any:
+        from .profit_guard_executor import ExchangePrecisionSpec, ProfitGuardExecutor
+
+        pr = pair.strip().upper()
+        fallback = ProfitGuardExecutor.precision_spec_for(self.exchange_name, pr)
+        sym = self._symbol(pr)
+        try:
+            data = self.http.request_json("GET", f"{self.BASE_URL}/api/v3/exchangeInfo?symbol={sym}", retry_on_error=True)
+            symbols = (data or {}).get("symbols") if isinstance(data, dict) else None
+            if not isinstance(symbols, list) or not symbols:
+                return fallback
+            info = next((s for s in symbols if isinstance(s, dict) and str(s.get("symbol") or "").upper() == sym), symbols[0])
+            filters = {str(f.get("filterType") or "").upper(): f for f in (info.get("filters") or []) if isinstance(f, dict)}
+            tick = _positive_decimal_or_none((filters.get("PRICE_FILTER") or {}).get("tickSize"))
+            step = _positive_decimal_or_none((filters.get("LOT_SIZE") or {}).get("stepSize"))
+            notional_f = filters.get("NOTIONAL") or filters.get("MIN_NOTIONAL") or {}
+            min_notional = _positive_decimal_or_none(notional_f.get("minNotional"))
+            if tick is None or step is None or min_notional is None:
+                return fallback
+            return ExchangePrecisionSpec(self.exchange_name, pr, tick, step.normalize(), min_notional)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Binance fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
+            return fallback
 
 
 class HtxAdapter(ExchangeAdapter):
@@ -906,6 +1166,12 @@ class HtxAdapter(ExchangeAdapter):
         client_order_id: str,
         post_only: bool = False,
     ) -> OrderExecutionResult:
+        rejected_res, qty_d, price_d = _preflight_spot_order(
+            self.exchange_name, pair, side, order_type, quantity, price, client_order_id
+        )
+        if rejected_res is not None:
+            return rejected_res
+
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
         acc_id = self._resolve_spot_account_id()
         htx_type = f"{sd.lower()}-{'limit-maker' if (ot == 'LIMIT' and post_only) else ot.lower()}"
@@ -913,14 +1179,14 @@ class HtxAdapter(ExchangeAdapter):
             "account-id": acc_id,
             "symbol": self._symbol(pr),
             "type": htx_type,
-            "amount": f"{quantity:.8f}".rstrip("0").rstrip("."),
+            "amount": str(qty_d),
             "client-order-id": client_order_id[:64],
             "source": "spot-api",
         }
         if ot == "LIMIT":
-            if price is None or price <= 0:
+            if price_d is None or price_d <= Decimal("0"):
                 raise ValueError("Harga LIMIT wajib > 0.")
-            body["price"] = f"{price:.8f}".rstrip("0").rstrip(".")
+            body["price"] = str(price_d)
         try:
             order_id = str(
                 self._signed_request("POST", "/v1/order/orders/place", json_body=body, retry_on_error=False) or ""
@@ -934,7 +1200,7 @@ class HtxAdapter(ExchangeAdapter):
                 outcome="ACCEPTED",
                 order_id=order_id,
                 client_order_id=client_order_id,
-                avg_fill_price=float(price or 0.0),
+                avg_fill_price=float(price_d if price_d is not None else (price or 0.0)),
                 timestamp_ms=int(time.time() * 1000),
             )
         except ExchangeAdapterError as exc:
@@ -978,6 +1244,7 @@ class HtxAdapter(ExchangeAdapter):
             raise ValueError("order_id atau client_order_id wajib diisi.")
         state_l = str(data.get("state") or "").lower()
         status_map = {
+            "submitting": "NEW",
             "submitted": "NEW",
             "partial-filled": "PARTIALLY_FILLED",
             "filled": "FILLED",
@@ -987,6 +1254,11 @@ class HtxAdapter(ExchangeAdapter):
         filled = float(data.get("field-amount") or 0.0)
         cash = float(data.get("field-cash-amount") or 0.0)
         avg_px = (cash / filled) if (filled > 0 and cash > 0) else float(data.get("price") or 0.0)
+        base, quote = pr.split("/", 1)
+        fee_curr = str(data.get("fee-currency") or "").upper()
+        fee_val = float(data.get("field-fees") or 0.0)
+        fee_base = fee_val if fee_curr == base.upper() else 0.0
+        fee_quote = fee_val if fee_curr == quote.upper() else (0.0 if fee_base > 0 else fee_val)
         return OrderExecutionResult(
             exchange=self.exchange_name,
             pair=pr,
@@ -998,7 +1270,9 @@ class HtxAdapter(ExchangeAdapter):
             client_order_id=str(data.get("client-order-id") or client_order_id),
             filled_qty=filled,
             avg_fill_price=avg_px,
-            fee_quote=float(data.get("field-fees") or 0.0),
+            fee_quote=fee_quote,
+            fee_base=fee_base,
+            fee_asset=fee_curr,
             timestamp_ms=int(time.time() * 1000),
         )
 
@@ -1021,6 +1295,34 @@ class HtxAdapter(ExchangeAdapter):
             client_order_id=client_order_id,
             timestamp_ms=int(time.time() * 1000),
         )
+
+    def fetch_trading_rules(self, pair: str) -> Any:
+        from .profit_guard_executor import ExchangePrecisionSpec, ProfitGuardExecutor
+
+        pr = pair.strip().upper()
+        fallback = ProfitGuardExecutor.precision_spec_for(self.exchange_name, pr)
+        sym = self._symbol(pr)
+        try:
+            data = self.http.request_json("GET", f"{self.BASE_URL}/v1/common/symbols", retry_on_error=True)
+            rows = (data or {}).get("data") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                return fallback
+            row = next((r for r in rows if isinstance(r, dict) and str(r.get("symbol") or "").lower() == sym), None)
+            if not row:
+                return fallback
+            p_prec = row.get("price-precision")
+            a_prec = row.get("amount-precision")
+            if not (isinstance(p_prec, int) and p_prec >= 0 and isinstance(a_prec, int) and a_prec >= 0):
+                return fallback
+            tick = _positive_decimal_or_none(Decimal(10) ** (-p_prec))
+            step = _positive_decimal_or_none(Decimal(10) ** (-a_prec))
+            min_notional = _positive_decimal_or_none(row.get("min-order-value"))
+            if tick is None or step is None or min_notional is None:
+                return fallback
+            return ExchangePrecisionSpec(self.exchange_name, pr, tick, step, min_notional)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("HTX fetch_trading_rules fallback (%s): %s", pr, redact_secrets(str(exc), self._secrets()))
+            return fallback
 
 
 def build_exchange_adapters(

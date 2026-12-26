@@ -364,6 +364,11 @@ class ExchangePrecisionSpec:
             return _ZERO
         return price.quantize(self.tick_size, rounding=ROUND_CEILING)
 
+    def quantize_price_down(self, price: Decimal) -> Decimal:
+        if price <= _ZERO:
+            return _ZERO
+        return price.quantize(self.tick_size, rounding=ROUND_DOWN)
+
     def quantize_price_half_up(self, price: Decimal) -> Decimal:
         if price <= _ZERO:
             return _ZERO
@@ -1063,6 +1068,9 @@ class ProfitGuardExecutor:
         reason: str = "Sniper Entry Tranche 1",
         now_ms: Optional[int] = None,
         client_order_id: str = "",
+        actual_coin_qty: Optional[Decimal] = None,
+        actual_fee_base: Optional[Decimal] = None,
+        actual_fee_quote: Optional[Decimal] = None,
     ) -> TrancheRecoveryCycle:
         fill_d = _d(fill_price)
         alloc_d = _d(total_allocated_pair_capital)
@@ -1093,6 +1101,9 @@ class ProfitGuardExecutor:
             reason=reason,
             now_ms=now_ms,
             client_order_id=client_order_id or f"{cycle_id}:T1",
+            actual_coin_qty=actual_coin_qty,
+            actual_fee_base=actual_fee_base,
+            actual_fee_quote=actual_fee_quote,
         )
         return cycle
 
@@ -1104,6 +1115,9 @@ class ProfitGuardExecutor:
         reason: str,
         now_ms: Optional[int] = None,
         client_order_id: str = "",
+        actual_coin_qty: Optional[Decimal] = None,
+        actual_fee_base: Optional[Decimal] = None,
+        actual_fee_quote: Optional[Decimal] = None,
     ) -> TrancheFill:
         tranche_num = tranche_index + 1
         oid = client_order_id or f"{cycle.cycle_id}:T{tranche_num}"
@@ -1124,30 +1138,50 @@ class ProfitGuardExecutor:
         if fill_d <= _ZERO:
             raise ValueError("fill_price must be strictly positive")
 
-        # [FIX: AUDIT-1] Compute exact coin qty quantized DOWN to exchange stepSize,
-        # enforce min_notional, and store exact Decimal components in TrancheFill.
-        entry_cost_rate = spec.entry_total_cost_dec
-        raw_net_for_coin = gross_target * (_ONE - entry_cost_rate)
-        raw_qty = raw_net_for_coin / fill_d
-        coin_qty_d = prec.quantize_qty_down(raw_qty)
-        if coin_qty_d <= _ZERO:
-            raise ValueError(
-                f"Kuantitas order terlalu kecil setelah stepSize {prec.step_size} untuk {cycle.exchange} {cycle.pair}"
-            )
+        if actual_coin_qty is not None:
+            raw_actual_qty = _d(actual_coin_qty)
+            fee_base_d = _d(actual_fee_base) if actual_fee_base is not None else _ZERO
+            net_coin_d = max(_ZERO, raw_actual_qty - fee_base_d)
+            coin_qty_d = prec.quantize_qty_down(net_coin_d)
+            if coin_qty_d <= _ZERO:
+                raise ValueError(
+                    f"Kuantitas order terlalu kecil setelah fee dan stepSize {prec.step_size} untuk {cycle.exchange} {cycle.pair}"
+                )
+            if actual_fee_quote is not None:
+                entry_fee_d = _d(actual_fee_quote)
+                entry_tax_d = _ZERO
+                actual_gross_cap = (raw_actual_qty * fill_d) + entry_fee_d
+                actual_net_for_coin = actual_gross_cap
+            else:
+                actual_net_for_coin = coin_qty_d * fill_d
+                entry_fee_d = actual_net_for_coin * spec.entry_taker_fee_dec
+                entry_tax_d = actual_net_for_coin * spec.entry_tax_dec
+                actual_gross_cap = actual_net_for_coin + entry_fee_d + entry_tax_d
+        else:
+            # [FIX: AUDIT-1] Compute exact coin qty quantized DOWN to exchange stepSize,
+            # enforce min_notional, and store exact Decimal components in TrancheFill.
+            entry_cost_rate = spec.entry_total_cost_dec
+            raw_net_for_coin = gross_target * (_ONE - entry_cost_rate)
+            raw_qty = raw_net_for_coin / fill_d
+            coin_qty_d = prec.quantize_qty_down(raw_qty)
+            if coin_qty_d <= _ZERO:
+                raise ValueError(
+                    f"Kuantitas order terlalu kecil setelah stepSize {prec.step_size} untuk {cycle.exchange} {cycle.pair}"
+                )
 
-        actual_net_for_coin = coin_qty_d * fill_d
-        actual_gross_cap = min(
-            gross_target,
-            actual_net_for_coin / max(Decimal("0.000001"), _ONE - entry_cost_rate),
-        )
-        if actual_gross_cap < prec.min_notional:
-            raise ValueError(
-                f"Nilai order {float(actual_gross_cap):,.4f} < min_notional {float(prec.min_notional):,.4f} "
-                f"untuk {cycle.exchange} {cycle.pair}"
+            actual_net_for_coin = coin_qty_d * fill_d
+            actual_gross_cap = min(
+                gross_target,
+                actual_net_for_coin / max(Decimal("0.000001"), _ONE - entry_cost_rate),
             )
-        entry_fee_d = actual_gross_cap * spec.entry_taker_fee_dec
-        entry_tax_d = actual_gross_cap * spec.entry_tax_dec
-        actual_net_for_coin = max(_ZERO, actual_gross_cap - entry_fee_d - entry_tax_d)
+            if actual_gross_cap < prec.min_notional:
+                raise ValueError(
+                    f"Nilai order {float(actual_gross_cap):,.4f} < min_notional {float(prec.min_notional):,.4f} "
+                    f"untuk {cycle.exchange} {cycle.pair}"
+                )
+            entry_fee_d = actual_gross_cap * spec.entry_taker_fee_dec
+            entry_tax_d = actual_gross_cap * spec.entry_tax_dec
+            actual_net_for_coin = max(_ZERO, actual_gross_cap - entry_fee_d - entry_tax_d)
 
         fill = TrancheFill(
             tranche_number=tranche_num,
@@ -1239,6 +1273,9 @@ class ProfitGuardExecutor:
         reason: str = "Smart Recovery Safety Order",
         now_ms: Optional[int] = None,
         client_order_id: str = "",
+        actual_coin_qty: Optional[Decimal] = None,
+        actual_fee_base: Optional[Decimal] = None,
+        actual_fee_quote: Optional[Decimal] = None,
     ) -> TrancheFill:
         if cycle.closed:
             raise ValueError("Cannot deploy safety order on closed cycle")
@@ -1253,6 +1290,9 @@ class ProfitGuardExecutor:
             reason=reason,
             now_ms=now_ms,
             client_order_id=client_order_id,
+            actual_coin_qty=actual_coin_qty,
+            actual_fee_base=actual_fee_base,
+            actual_fee_quote=actual_fee_quote,
         )
         # Recompute floor lock & peak since BEP relative to the new lower Min_Profitable_Exit_Price
         _, _, min_exit_d = self.compute_exact_bep_and_min_exit_decimal(cycle)

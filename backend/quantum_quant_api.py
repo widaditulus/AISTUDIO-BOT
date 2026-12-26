@@ -64,10 +64,12 @@ from backend.engine.exchange_adapters import (
     MAKER_FIRST_LIVE_GATE_ENABLED,
     OrderExecutionResult,
     build_exchange_adapters,
+    is_live_vps_execution_enabled,
     redact_secrets,
     resolve_vps_runtime_mode,
 )
 from backend.engine.postgres_state_store import (
+    LoadResult,
     PostgresStateStore,
     canonicalize_state_payload,
 )
@@ -1987,11 +1989,49 @@ class VpsBotRuntime:
         self.last_market_context: Dict[str, Any] = {}
         self.heartbeat_error_count = 0
         self.last_heartbeat_error = ""
+        # Strictly in-memory observability ring buffer for skipped/blocked decisions.
+        # MUST NOT be persisted to SQLite, last_market_context, or Neon snapshots.
+        self._decision_reasons: List[Dict[str, Any]] = []
         self._restore_from_store()
+
+    def _log_decision_reason(
+        self,
+        exchange: str,
+        pair: str,
+        code: str,
+        reason: str,
+        *,
+        now_ms: Optional[int] = None,
+    ) -> None:
+        safe_reason = redact_secrets(str(reason or ""))
+        entry = {
+            "timestamp_ms": int(now_ms if now_ms is not None else time.time() * 1000),
+            "exchange": str(exchange or "").upper(),
+            "pair": str(pair or "").upper(),
+            "code": str(code or ""),
+            "reason": safe_reason,
+        }
+        with self._lock:
+            self._decision_reasons.append(entry)
+            if len(self._decision_reasons) > 200:
+                del self._decision_reasons[:-200]
+        logging.getLogger(__name__).info(
+            "BOT_DECISION [%s %s] %s: %s",
+            entry["exchange"],
+            entry["pair"],
+            entry["code"],
+            safe_reason,
+        )
 
     def _restore_from_store(self) -> None:
         """[FIX: AUDIT-4] Restores full persisted runtime state atomically on boot/recovery."""
-        pg_snapshot = self._pg_store.load_state() if self._pg_store.is_enabled else None
+        res = self._pg_store.load_state_result() if self._pg_store.is_enabled else LoadResult(status="NOT_FOUND")
+        if is_live_vps_execution_enabled():
+            if not self._pg_store.is_enabled:
+                raise RuntimeError("DATABASE_URL wajib dikonfigurasi saat ENABLE_LIVE_VPS_EXECUTION=true (fail-closed).")
+            if res.status == "ERROR":
+                raise RuntimeError(f"Gagal koneksi Neon PostgreSQL saat boot pada mode live: {res.error} (fail-closed).")
+        pg_snapshot = res.payload if res.status == "OK" else None
         with self._lock:
             if isinstance(pg_snapshot, dict) and pg_snapshot:
                 if "bot_running" in pg_snapshot:
@@ -2204,7 +2244,7 @@ class VpsBotRuntime:
                 "exchange": exchange.upper(),
                 "pair": pair.upper(),
                 "action": action,
-                "detail_id": detail_id,
+                "detail_id": redact_secrets(str(detail_id or "")),
                 "fee_amount": round(float(fee_amount), 6),
                 "tax_amount": round(float(tax_amount), 6),
                 "price": round(float(price), 6),
@@ -2258,6 +2298,9 @@ class VpsBotRuntime:
         has_15m_60m_bullish_reversal: bool = False,
         delete_pending_id: Optional[str] = None,
         skip_wallet_check: bool = False,
+        actual_coin_qty: Optional[float] = None,
+        actual_fee_base: Optional[float] = None,
+        actual_fee_quote: Optional[float] = None,
     ) -> Tuple[Optional[TrancheRecoveryCycle], str]:
         """
         [FIX: AUDIT-4] Opens Tranche 1 atomically in SQLite with Safe_Max_Pairs & cooldown governor,
@@ -2321,6 +2364,9 @@ class VpsBotRuntime:
                     reason=reason,
                     now_ms=now_ms,
                     client_order_id=idem_key,
+                    actual_coin_qty=Decimal(str(actual_coin_qty)) if actual_coin_qty is not None else None,
+                    actual_fee_base=Decimal(str(actual_fee_base)) if actual_fee_base is not None else None,
+                    actual_fee_quote=Decimal(str(actual_fee_quote)) if actual_fee_quote is not None else None,
                 )
                 t1 = cycle.tranches[0]
                 wallet_key = "idr_available" if cycle.quote_currency == "IDR" else "usdt_available"
@@ -2395,6 +2441,9 @@ class VpsBotRuntime:
         idempotency_key: Optional[str] = None,
         delete_pending_id: Optional[str] = None,
         skip_wallet_check: bool = False,
+        actual_coin_qty: Optional[float] = None,
+        actual_fee_base: Optional[float] = None,
+        actual_fee_quote: Optional[float] = None,
     ) -> Tuple[Optional[TrancheFill], str]:
         try:
             with self._lock:
@@ -2417,6 +2466,9 @@ class VpsBotRuntime:
                     reason=reason,
                     now_ms=now_ms,
                     client_order_id=idem_key,
+                    actual_coin_qty=Decimal(str(actual_coin_qty)) if actual_coin_qty is not None else None,
+                    actual_fee_base=Decimal(str(actual_fee_base)) if actual_fee_base is not None else None,
+                    actual_fee_quote=Decimal(str(actual_fee_quote)) if actual_fee_quote is not None else None,
                 )
                 wallet_key = "idr_available" if staged_cycle.quote_currency == "IDR" else "usdt_available"
                 fee_key = "total_fees_taxes_idr" if staged_cycle.quote_currency == "IDR" else "total_fees_taxes_usdt"
@@ -2731,10 +2783,11 @@ class VpsBotRuntime:
         return decision
 
     def record_heartbeat_error(self, exc: BaseException) -> None:
+        safe_err = redact_secrets(f"{type(exc).__name__}: {exc}")
         with self._lock:
             self.heartbeat_error_count += 1
-            self.last_heartbeat_error = f"{type(exc).__name__}: {exc}"
-        logging.getLogger(__name__).error("VPS heartbeat tick failed: %s", exc, exc_info=True)
+            self.last_heartbeat_error = safe_err
+        logging.getLogger(__name__).error("VPS heartbeat tick failed: %s", safe_err)
 
     def _remove_pending_order_locked(self, client_order_id: str, log_entry: Optional[Dict[str, Any]] = None) -> None:
         self._store.commit_atomic(
@@ -2744,6 +2797,43 @@ class VpsBotRuntime:
         self.pending_exchange_orders.pop(client_order_id, None)
         if log_entry is not None:
             self.execution_logs = ([log_entry] + self.execution_logs)[:60]
+
+    def manually_resolve_pending_order_atomic(
+        self,
+        client_order_id: str,
+        reason: str = "",
+        now_ms: Optional[int] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Manually resolves a stuck/AMBIGUOUS/RECONCILE_FAILED pending order after operator confirmation.
+        Matches Android PendingOrderReconciler.resolvePendingManually audit log semantics.
+        """
+        cid = str(client_order_id or "").strip()
+        if not cid:
+            return False, "client_order_id wajib diisi."
+        raw_reason = str(reason or "").strip() or "Diselesaikan manual oleh pengguna setelah verifikasi di bursa."
+        safe_reason = redact_secrets(raw_reason)
+        with self._lock:
+            pending = self.pending_exchange_orders.get(cid)
+            if pending is None:
+                return False, f"Pending order {cid} tidak ditemukan."
+            ex = str(pending.get("exchange") or "INDODAX").upper()
+            pr = str(pending.get("pair") or "BTC/IDR").upper()
+            side = str(pending.get("side") or "").upper()
+            status_val = str(pending.get("status") or "PENDING")
+            px = float(pending.get("price") or 0.0)
+            audit_log = self._build_log_entry(
+                ex,
+                pr,
+                "PENYELESAIAN_PENDING_MANUAL",
+                f"{cid} ({side} {pr}, status={status_val}): {safe_reason}",
+                px if px > 0 else 0.0,
+                "WARNING",
+                is_live_order=True,
+            )
+            self._remove_pending_order_locked(cid, log_entry=audit_log)
+        self._sync_pg_if_changed()
+        return True, f"Pending order {cid} diselesaikan manual: {safe_reason}"
 
     def _record_pending_order_atomic(self, order: Dict[str, Any], log_entry: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
@@ -2908,8 +2998,10 @@ class VpsBotRuntime:
             try:
                 status_res = adapter.get_order_status(pr, order_id=ex_oid, client_order_id=cid_order)
             except ExchangeAdapterError as exc:
+                safe_err = redact_secrets(str(exc))
+                self._log_decision_reason(ex, pr, "PENDING_RECONCILE_RETRY", safe_err, now_ms=now_ms)
                 with self._lock:
-                    self._record_log(ex, pr, "PENDING_RECONCILE_RETRY", redact_secrets(str(exc)), float(p_order.get("price") or 0.0), "WARNING")
+                    self._record_log(ex, pr, "PENDING_RECONCILE_RETRY", safe_err, float(p_order.get("price") or 0.0), "WARNING")
                 continue
 
             st = str(status_res.status or "").upper()
@@ -2919,6 +3011,7 @@ class VpsBotRuntime:
                 cyc_id = str(p_order.get("cycle_id") or "")
                 fill_px = float(status_res.avg_fill_price or p_order.get("price") or 0.0)
                 if fill_px <= 0.0:
+                    self._log_decision_reason(ex, pr, "RECONCILE_ZERO_FILL_PRICE", f"Order {cid_order} FILLED dengan fill_px<=0", now_ms=now_ms)
                     continue
                 payload = p_order.get("payload") if isinstance(p_order.get("payload"), dict) else {}
                 if side == "BUY" and t_num == 1:
@@ -2937,6 +3030,9 @@ class VpsBotRuntime:
                         has_15m_60m_bullish_reversal=bool(payload.get("has_15m_60m_bullish_reversal", False)),
                         delete_pending_id=cid_order,
                         skip_wallet_check=True,
+                        actual_coin_qty=status_res.filled_qty if status_res.filled_qty > 0 else None,
+                        actual_fee_base=status_res.fee_base if status_res.fee_base > 0 else None,
+                        actual_fee_quote=status_res.fee_quote if status_res.fee_quote > 0 else None,
                     )
                 elif side == "BUY" and t_num >= 2:
                     self.deploy_safety_order_atomic(
@@ -2947,6 +3043,9 @@ class VpsBotRuntime:
                         idempotency_key=cid_order,
                         delete_pending_id=cid_order,
                         skip_wallet_check=True,
+                        actual_coin_qty=status_res.filled_qty if status_res.filled_qty > 0 else None,
+                        actual_fee_base=status_res.fee_base if status_res.fee_base > 0 else None,
+                        actual_fee_quote=status_res.fee_quote if status_res.fee_quote > 0 else None,
                     )
                 elif side == "SELL":
                     try:
@@ -2980,7 +3079,18 @@ class VpsBotRuntime:
                 updated["status"] = st or updated.get("status", "AMBIGUOUS")
                 if status_res.order_id:
                     updated["exchange_order_id"] = status_res.order_id
+                if status_res.filled_qty > 0:
+                    updated["filled_qty"] = float(status_res.filled_qty)
+                if status_res.avg_fill_price > 0:
+                    updated["avg_fill_price"] = float(status_res.avg_fill_price)
                 self._record_pending_order_atomic(updated)
+                self._log_decision_reason(
+                    ex,
+                    pr,
+                    f"PENDING_ORDER_{updated['status']}",
+                    f"Order {cid_order} masih {updated['status']} (filled={updated.get('filled_qty', 0.0)})",
+                    now_ms=now_ms,
+                )
 
     def run_background_tick(self, now_ms: Optional[int] = None) -> None:
         """
@@ -3035,7 +3145,8 @@ class VpsBotRuntime:
                     ask = tk.ask if tk.ask > 0 else tk.last
                     last = tk.last if tk.last > 0 else bid
                     quotes[(ex, pr)] = (last, bid, ask)
-            except ExchangeAdapterError:
+            except ExchangeAdapterError as exc:
+                self._log_decision_reason(ex, pr, "TICKER_FETCH_ERROR", str(exc), now_ms=ts_ms)
                 continue
 
         if vps_mode == "live_full":
@@ -3105,6 +3216,7 @@ class VpsBotRuntime:
                 has_pending_buy = self._has_pending_order(cyc.exchange, cyc.pair, "BUY")
 
             if bid <= 0:
+                self._log_decision_reason(staged_cyc.exchange, staged_cyc.pair, "INVALID_BID", "Best bid <= 0", now_ms=ts_ms)
                 continue
 
             if cyc_mode != "live_spot":
@@ -3188,8 +3300,10 @@ class VpsBotRuntime:
                 if cyc_after is None or cyc_after.closed or cyc_after.active_tranches >= 4:
                     continue
                 if self._has_pending_order(cyc_after.exchange, cyc_after.pair, "BUY"):
+                    self._log_decision_reason(cyc_after.exchange, cyc_after.pair, "SO_SKIP_PENDING_BUY", "Pending BUY order masih aktif", now_ms=ts_ms)
                     continue
                 if _normalize_execution_mode(self.cycle_modes.get(cid, self.execution_mode)) == "live_spot" and vps_mode != "live_full":
+                    self._log_decision_reason(cyc_after.exchange, cyc_after.pair, "SO_SKIP_LIVE_MONITOR_ONLY", vps_mode_msg, now_ms=ts_ms)
                     continue
                 cyc_snap = copy.deepcopy(cyc_after)
                 sig_ctx = self._extract_signal_context_for_pair(
@@ -3210,6 +3324,7 @@ class VpsBotRuntime:
                 min_drawdown_pct=float(cfg.get("dca_trigger_drop_pct", 1.8)),
             )
             if not so_dec.should_deploy_safety_order:
+                self._log_decision_reason(cyc_snap.exchange, cyc_snap.pair, "SO_NOT_TRIGGERED", so_dec.reason, now_ms=ts_ms)
                 continue
 
             so_cid = f"{cid}:T{so_dec.next_tranche_number}"
@@ -3232,6 +3347,13 @@ class VpsBotRuntime:
                 with self._lock:
                     already_so = self._store.has_idempotency_key(so_cid) or (so_cid in self.pending_exchange_orders)
                 if qty_f <= 0 or already_so:
+                    self._log_decision_reason(
+                        cyc_snap.exchange,
+                        cyc_snap.pair,
+                        "SO_QTY_ZERO_OR_DUPLICATE",
+                        f"qty_f={qty_f}, already_so={already_so}",
+                        now_ms=ts_ms,
+                    )
                     continue
                 res = adapter.place_spot_order(
                     pair=cyc_snap.pair,
@@ -3250,6 +3372,9 @@ class VpsBotRuntime:
                         reason=so_dec.reason,
                         now_ms=ts_ms,
                         idempotency_key=so_cid,
+                        actual_coin_qty=res.filled_qty if res.filled_qty > 0 else None,
+                        actual_fee_base=res.fee_base if res.fee_base > 0 else None,
+                        actual_fee_quote=res.fee_quote if res.fee_quote > 0 else None,
                     )
                 elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                     self._record_pending_order_atomic(
@@ -3282,9 +3407,17 @@ class VpsBotRuntime:
                 if not self.bot_running:
                     return
                 if self._has_pending_order(target_ex, pair, "BUY"):
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_PENDING_BUY", "Pending BUY order masih aktif", now_ms=ts_ms)
                     continue
                 open_on_ex = [c for c in self.cycles.values() if not c.closed and c.exchange.upper() == target_ex]
                 if len(open_on_ex) >= int(cfg.get("max_open_positions", 2)):
+                    self._log_decision_reason(
+                        target_ex,
+                        pair,
+                        "ENTRY_SKIP_MAX_OPEN_POSITIONS",
+                        f"{len(open_on_ex)}/{int(cfg.get('max_open_positions', 2))} posisi terbuka",
+                        now_ms=ts_ms,
+                    )
                     break
                 exp_gate = _EXPOSURE_GOVERNOR.evaluate_entry_exposure(
                     exchange=target_ex,
@@ -3294,11 +3427,13 @@ class VpsBotRuntime:
                     now_ms=ts_ms,
                 )
                 if not exp_gate.allowed:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_EXPOSURE_GOVERNOR", exp_gate.reason, now_ms=ts_ms)
                     continue
 
                 quote_ccy = "IDR" if pair.endswith("/IDR") else "USDT"
                 breached, breach_msg = self._compute_daily_loss_breached(target_ex, quote_ccy, ts_ms)
                 if breached:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_DAILY_LOSS_BREAKER", breach_msg, now_ms=ts_ms)
                     self._record_log(target_ex, pair, "DAILY_LOSS_BREAKER", breach_msg, 0.0, "WARNING")
                     break
 
@@ -3312,10 +3447,13 @@ class VpsBotRuntime:
                 else:
                     entry_px = float(market_ctx.get("price") or 0.0) if pair == active_pairs[0] else 0.0
                 if entry_px <= 0.0:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_MISSING_PRICE", "Harga entry <= 0", now_ms=ts_ms)
                     continue
 
                 sig_ctx = self._extract_signal_context_for_pair(target_ex, pair, market_ctx, struct_4h_snap, entry_px)
                 if not sig_ctx["entry_signal_ready"]:
+                    sig_code = "ENTRY_SKIP_STALE_CANDLES" if bool(market_ctx.get("stale_candles") or market_ctx.get("candles_stale")) else "ENTRY_SKIP_SIGNAL_NOT_READY"
+                    self._log_decision_reason(target_ex, pair, sig_code, "Sinyal entry belum siap / stale candles", now_ms=ts_ms)
                     continue
 
                 regime_ok, _regime_reason = evaluate_market_regime_entry_gate(
@@ -3324,6 +3462,8 @@ class VpsBotRuntime:
                     has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
                 )
                 if not regime_ok:
+                    reg_code = "ENTRY_SKIP_ATR_EXTENSION" if "atr" in str(_regime_reason).lower() else "ENTRY_SKIP_REGIME_GATE"
+                    self._log_decision_reason(target_ex, pair, reg_code, _regime_reason, now_ms=ts_ms)
                     continue
 
                 wallet_key = "idr_available" if quote_ccy == "IDR" else "usdt_available"
@@ -3333,11 +3473,19 @@ class VpsBotRuntime:
                 configured_cap = float(cfg.get("order_capital") or 0.0)
                 total_pair_cap = min(configured_cap, max_usable) if configured_cap > 0 else avail_quote
                 if total_pair_cap <= 0.0:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_ZERO_CAPITAL", "total_pair_cap <= 0", now_ms=ts_ms)
                     continue
 
                 prec = _PROFIT_GUARD.precision_spec_for(target_ex, pair)
                 t1_cap_d = _d(total_pair_cap) * Decimal("0.20")
                 if t1_cap_d < prec.min_notional or _d(avail_quote) < t1_cap_d:
+                    self._log_decision_reason(
+                        target_ex,
+                        pair,
+                        "ENTRY_SKIP_BELOW_MIN_NOTIONAL",
+                        f"t1_cap={float(t1_cap_d):.4f}, min_notional={float(prec.min_notional):.4f}, avail={avail_quote:.4f}",
+                        now_ms=ts_ms,
+                    )
                     continue
 
                 bucket = sig_ctx["signal_bucket"] if sig_ctx["signal_bucket"] is not None else (ts_ms // 60_000)
@@ -3345,6 +3493,7 @@ class VpsBotRuntime:
                 cycle_id = f"vps-{target_ex.lower()}-{clean_pair}-{bucket}"
                 t1_cid = f"{cycle_id}:T1"
                 if self._store.has_idempotency_key(t1_cid) or cycle_id in self.cycles:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_IDEMPOTENT", f"Idempotency key {t1_cid} sudah ada", now_ms=ts_ms)
                     continue
 
             if vps_mode == "paper_full":
@@ -3365,10 +3514,12 @@ class VpsBotRuntime:
             elif vps_mode == "live_full":
                 adapter = self._adapters.get(target_ex)
                 if adapter is None:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_NO_ADAPTER", f"Adapter {target_ex} tidak tersedia", now_ms=ts_ms)
                     continue
                 qty_d = prec.quantize_qty_down(t1_cap_d / _d(entry_px))
                 qty_f = float(qty_d)
                 if qty_f <= 0.0:
+                    self._log_decision_reason(target_ex, pair, "ENTRY_SKIP_QTY_ZERO", f"qty <= 0 setelah step_size {prec.step_size}", now_ms=ts_ms)
                     continue
                 res = adapter.place_spot_order(
                     pair=pair,
@@ -3394,6 +3545,9 @@ class VpsBotRuntime:
                         market_regime=sig_ctx["market_regime"],
                         structural_4h_classification=sig_ctx["structural_4h_classification"],
                         has_15m_60m_bullish_reversal=sig_ctx["has_15m_60m_bullish_reversal"],
+                        actual_coin_qty=res.filled_qty if res.filled_qty > 0 else None,
+                        actual_fee_base=res.fee_base if res.fee_base > 0 else None,
+                        actual_fee_quote=res.fee_quote if res.fee_quote > 0 else None,
                     )
                 elif res.status in ("NEW", "PARTIALLY_FILLED", "AMBIGUOUS"):
                     self._record_pending_order_atomic(
@@ -3635,7 +3789,7 @@ class VpsBotRuntime:
                     }
                     for o in self.pending_exchange_orders.values()
                 ],
-                "last_market_context_message": ctx_msg or vps_mode_reason,
+                "last_market_context_message": redact_secrets(ctx_msg) if ctx_msg else vps_mode_reason,
                 "no_loss_sell_invariant_active": True,
                 "safe_max_pairs": _EXPOSURE_GOVERNOR.safe_max_pairs_for(ex),
                 "wallets": dict(self.wallets),
@@ -3644,7 +3798,14 @@ class VpsBotRuntime:
                 "config": cfg_out,
                 "open_positions": open_pos_dtos,
                 "closed_trades": list(self.closed_trades[:40]),
-                "execution_logs": list(self.execution_logs[:60]),
+                "execution_logs": [
+                    (
+                        dict(log_item, detail_id=redact_secrets(str(log_item.get("detail_id") or "")))
+                        if isinstance(log_item, dict)
+                        else log_item
+                    )
+                    for log_item in self.execution_logs[:60]
+                ],
                 "pending_fvg_orders": list(self.pending_fvg_orders),
                 "live_prices": live_prices,
                 "structural_4h": self.last_structural_4h,
@@ -4015,7 +4176,7 @@ if HAS_FASTAPI:
                     req.trigger_reason,
                 )
             except LiveSpotCloseForbidden as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
+                raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=f"Cycle {req.cycle_id} not found") from exc
             state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
@@ -4048,7 +4209,7 @@ if HAS_FASTAPI:
                 chart_tf=chart_tf,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
 
     @app.post("/api/bot/start")
     async def start_vps_bot(
@@ -4060,7 +4221,7 @@ if HAS_FASTAPI:
         try:
             await asyncio.to_thread(_VPS_RUNTIME.start_bot_atomic, payload)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
         return {"ok": True, "status": "RUNNING", "bot_running": True, "is_running": True, "state": state}
 
@@ -4079,7 +4240,7 @@ if HAS_FASTAPI:
             "status": "STOPPED",
             "bot_running": False,
             "is_running": False,
-            "message": reason,
+            "message": redact_secrets(reason),
             "state": state,
         }
 
@@ -4098,7 +4259,7 @@ if HAS_FASTAPI:
             "status": "STOPPED",
             "bot_running": False,
             "is_running": False,
-            "message": reason,
+            "message": redact_secrets(reason),
             "state": state,
         }
 
@@ -4112,9 +4273,9 @@ if HAS_FASTAPI:
         try:
             await asyncio.to_thread(_VPS_RUNTIME.reset_simulation_atomic, payload or {})
         except LiveSpotResetForbidden as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=redact_secrets(str(exc))) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
         return {"ok": True, "status": "RESET", "bot_running": _VPS_RUNTIME.bot_running, "state": state}
 
@@ -4128,8 +4289,27 @@ if HAS_FASTAPI:
         try:
             await asyncio.to_thread(_VPS_RUNTIME.update_config_atomic, payload)
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_secrets(str(exc))) from exc
         state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
         return {"ok": True, "status": "UPDATED", "bot_running": _VPS_RUNTIME.bot_running, "state": state}
+
+    @app.post("/api/bot/pending/resolve-manual")
+    async def resolve_pending_manual_endpoint(
+        request: Request,
+        payload: Dict[str, Any],
+        x_api_token: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _verify_api_token(x_api_token, request)
+        cid = str((payload or {}).get("client_order_id") or "").strip()
+        reason = str((payload or {}).get("reason") or "")
+        ok, message = await asyncio.to_thread(
+            _VPS_RUNTIME.manually_resolve_pending_order_atomic,
+            cid,
+            reason,
+        )
+        if not ok:
+            raise HTTPException(status_code=404, detail=redact_secrets(message))
+        state = await asyncio.to_thread(_VPS_RUNTIME.snapshot_state)
+        return {"ok": True, "status": "RESOLVED_MANUAL", "message": redact_secrets(message), "state": state}
 else:  # pragma: no cover
     app = None
