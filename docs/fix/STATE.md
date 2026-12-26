@@ -30,4 +30,23 @@
   - `sha256sum backend/quantum_signals.db` → `3cd8e14cb2aec0606158a1bee812872694bb6118293d86dbf29e1974a0273cb7` (utuh).
   - Catatan: `ENABLE_LIVE_VPS_EXECUTION` tetap `False` di kode sumber (`is_live_vps_execution_enabled()` membandingkan env); `pytest`/`ruff`/`fastapi` tidak terpasang di container ini.
 
+## Stop Latch, Format Order, Exit LIMIT IOC & Partial SELL `closed_trades` (`backend/`) — VERIFIED (2026-12-26)
+- `backend/engine/postgres_state_store.py`:
+  - Tabel unfenced `bot_control` (`:257`), `set_stop_flag` (`:325`), `get_stop_flag` (`:345`, fail-closed `None` pada gangguan DB).
+- `backend/engine/exchange_adapters.py`:
+  - `_safe_client_id()` (`:590`) alfanumerik aman (32 char Indodax, 64 char HTX) dengan prioritas `order_id` saat `get_order_status`/`cancel_order` agar rekonsiliasi order lama terjaga (`:803`, `:1325`).
+  - Beli `MARKET` BUY Indodax (`:665`) mengirim nominal quote (`idr`/`usdt` `ROUND_DOWN`), HTX (`:1240`) mengirim quote `amount` (`ROUND_DOWN`), plus `time_in_force="IOC"` pada Binance (`:959`), HTX (`sell-ioc`, `:1240`), dan emulasi Indodax (`LIMIT` → `cancelOrder` → `getOrder`, `:665`).
+- `backend/quantum_quant_api.py`:
+  - `stop_bot_atomic` (`:4342`) & `/api/bot/stop` (`:5017`) / `/api/bot/emergency-stop` (`:5040`) selalu diterima di instance mana pun tanpa HTTP 409 (`stop_persisted` + HTTP `202` jika DB gagal), `_refresh_stop_flag` (`:4320`), dan hanya `start_bot_atomic` (`:4289`) yang menghapus stop flag.
+  - Blokir order `live_full` tanpa ticker segar (`SKIP_NO_FRESH_TICKER` / `ENTRY_SKIP_NO_FRESH_TICKER`) serta observabilitas `why_no_entry` pada `snapshot_state` (`:4594`).
+  - Exit profit live (`close_position_atomic` `:2649` dan Step 3 otomatis `:3754`) selalu mengirim `LIMIT IOC` di harga floor `NO_LOSS_SELL +0,80%` (`compute_exact_bep_and_min_exit_decimal`), membukukan hanya qty terisi, serta rekonsiliasi cancel/timeout di `_reconcile_pending_orders_step` (`:3480`).
+  - `_book_partial_sell_fill_atomic` (`:3051`) membukukan setiap jual parsial ke `closed_trades` (`id = vps-partial-{idem_key}`) **tepat sekali** lengkap dengan `coin_qty`, `net_pnl_value`, dan `exit_fee_tax`/`total_fee_tax`.
+- Verifikasi:
+  - `python3 -m py_compile` seluruh berkas backend terkait → **OK**.
+  - `python3 -m unittest backend/test_stop_price_exchange_format.py -v` → **Ran 11 tests — OK**.
+  - Suite unittest penuh 17 file non-pytest (`python3 -m unittest ...`) → **Ran 122 tests in 5.371s — OK (skipped=2)** (`FastAPI not installed`; `test_wp11_backend_hardening.py` `BLOCKED` karena `pytest` tidak terpasang di container).
+  - `grep -n "place_spot_order(" backend/quantum_quant_api.py` → 1 baris (`:3365`).
+  - `sha256sum backend/quantum_signals.db` → `3cd8e14cb2aec0606158a1bee812872694bb6118293d86dbf29e1974a0273cb7` (utuh).
+
+
 

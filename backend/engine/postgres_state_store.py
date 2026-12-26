@@ -254,6 +254,7 @@ class PostgresStateStore:
             cur.execute(_CREATE_TABLE_SQL)
             cur.execute(_CREATE_LEASE_TABLE_SQL)
             cur.execute(_CREATE_STRUCTURED_TABLES_SQL)
+            cur.execute("CREATE TABLE IF NOT EXISTS bot_control (control_key TEXT PRIMARY KEY, stop_requested BOOLEAN NOT NULL);")
         self._schema_initialized = True
 
     def ensure_schema(self) -> bool:
@@ -320,6 +321,42 @@ class PostgresStateStore:
         if res.status == "OK":
             return res.payload
         return None
+
+    def set_stop_flag(self, value: bool) -> bool:
+        """Stop darurat: sengaja TANPA fencing agar instance mana pun bisa menghentikan bot."""
+        if not self.is_enabled:
+            return True
+        with self._io_lock:
+            try:
+                with self._connect() as conn:
+                    self._ensure_schema_on_conn(conn)
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT INTO bot_control (control_key, stop_requested) VALUES (%s, %s) "
+                            "ON CONFLICT (control_key) DO UPDATE SET stop_requested = EXCLUDED.stop_requested;",
+                            (self.state_key, bool(value)),
+                        )
+                    conn.commit()
+                return True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("set_stop_flag failed: %s", redact_database_error(exc, self._database_url))
+                return False
+
+    def get_stop_flag(self) -> Optional[bool]:
+        """True/False, atau None bila tidak bisa dibaca (pemanggil wajib fail-closed)."""
+        if not self.is_enabled:
+            return False
+        with self._io_lock:
+            try:
+                with self._connect() as conn:
+                    self._ensure_schema_on_conn(conn)
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT stop_requested FROM bot_control WHERE control_key = %s;", (self.state_key,))
+                        row = cur.fetchone()
+                return bool(row) and isinstance(row, (tuple, list)) and row[0] is True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("get_stop_flag failed: %s", redact_database_error(exc, self._database_url))
+                return None
 
     def acquire_leader_lease(self, lease_key: str, owner_id: str) -> Tuple[bool, int]:
         if not self.is_enabled:

@@ -179,13 +179,16 @@ class _FakeLiveAdapter(ExchangeAdapter):
         price,
         client_order_id: str,
         post_only: bool = False,
+        time_in_force: str | None = None,
     ) -> OrderExecutionResult:
         rec = {
             "pair": pair,
             "side": side.upper(),
             "order_type": order_type,
             "quantity": quantity,
+            "price": price,
             "client_order_id": client_order_id,
+            "time_in_force": time_in_force,
         }
         with self.lock:
             self.post_calls.append(rec)

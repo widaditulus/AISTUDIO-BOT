@@ -109,6 +109,16 @@ class _FencedMockCursor:
             self._db["rows"][key] = payload_json
             self._db["upsert_count"] += 1
             self._last_row = None
+        elif normalized.startswith("SELECT STOP_REQUESTED FROM BOT_CONTROL"):
+            key = str(params[0]) if params else ""
+            if key in self._db.setdefault("control", {}):
+                self._last_row = (bool(self._db["control"][key]),)
+            else:
+                self._last_row = None
+        elif normalized.startswith("INSERT INTO BOT_CONTROL"):
+            assert params is not None and len(params) == 2
+            self._db.setdefault("control", {})[str(params[0])] = bool(params[1])
+            self._last_row = None
         else:
             raise AssertionError(f"Unexpected SQL in fenced mock: {sql}")
 

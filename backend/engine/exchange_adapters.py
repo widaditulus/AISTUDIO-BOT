@@ -467,6 +467,7 @@ class ExchangeAdapter(ABC):
         price: Optional[float],
         client_order_id: str,
         post_only: bool = False,
+        time_in_force: Optional[str] = None,
     ) -> OrderExecutionResult:
         raise NotImplementedError
 
@@ -558,7 +559,10 @@ def _preflight_spot_order(
 
     price_d: Optional[Decimal] = None
     if price is not None and price > 0:
-        price_d = prec.quantize_price_down(Decimal(str(price)))
+        if sd == "SELL" and ot == "LIMIT":
+            price_d = prec.quantize_price_up(Decimal(str(price)))
+        else:
+            price_d = prec.quantize_price_down(Decimal(str(price)))
 
     # Fail-closed min_notional verification
     if price_d is not None and price_d > Decimal("0"):
@@ -581,6 +585,13 @@ def _preflight_spot_order(
             )
 
     return None, qty_d, price_d
+
+
+def _safe_client_id(client_order_id: str, limit: int) -> str:
+    """ID deterministik yang hanya berisi huruf/angka/_/-."""
+    if len(client_order_id) <= limit and re.fullmatch(r"[A-Za-z0-9_-]+", client_order_id):
+        return client_order_id
+    return "q" + hashlib.sha256(client_order_id.encode()).hexdigest()[: limit - 1]
 
 
 class IndodaxAdapter(ExchangeAdapter):
@@ -660,6 +671,7 @@ class IndodaxAdapter(ExchangeAdapter):
         price: Optional[float],
         client_order_id: str,
         post_only: bool = False,
+        time_in_force: Optional[str] = None,
     ) -> OrderExecutionResult:
         rejected_res, qty_d, price_d = _preflight_spot_order(
             self.exchange_name, pair, side, order_type, quantity, price, client_order_id
@@ -668,24 +680,86 @@ class IndodaxAdapter(ExchangeAdapter):
             return rejected_res
 
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        tif = (time_in_force or "").strip().upper()
         base, quote = pr.split("/", 1)
         sym = f"{base.lower()}_{quote.lower()}"
         params: Dict[str, Any] = {
             "pair": sym,
             "type": sd.lower(),
-            "client_order_id": client_order_id[:32],
+            "client_order_id": _safe_client_id(client_order_id, 32),
             "order_type": "market" if (ot == "MARKET" or not MAKER_FIRST_LIVE_GATE_ENABLED and not post_only and ot == "MARKET") else "limit",
         }
         if params["order_type"] == "limit":
             if price_d is None or price_d <= Decimal("0"):
                 raise ValueError("Harga LIMIT wajib > 0.")
             params["price"] = str(price_d)
-        params[base.lower()] = str(qty_d)
+        if sd == "BUY" and params["order_type"] == "market":
+            if price_d is None or price_d <= Decimal("0"):
+                raise ValueError("Harga acuan wajib untuk beli pasar Indodax.")
+            step = Decimal("1") if quote == "IDR" else Decimal("0.01")
+            params[quote.lower()] = str((qty_d * price_d).quantize(step, rounding=ROUND_DOWN))
+        else:
+            params[base.lower()] = str(qty_d)
         try:
             ret = self._private_post("trade", params, retry_on_error=False)
             order_id = str(ret.get("order_id") or "")
             filled = float(ret.get(f"receive_{base.lower()}" if sd == "BUY" else f"sold_{base.lower()}") or 0.0)
             fee_val = float(ret.get("fee") or 0.0)
+            ref_px = float(price_d if price_d is not None else (price or 0.0))
+            if params["order_type"] == "limit" and tif == "IOC":
+                remain_raw = ret.get(f"remain_{base.lower()}")
+                if remain_raw is not None and float(remain_raw) <= 0.0 and filled > 0.0:
+                    return OrderExecutionResult(
+                        exchange=self.exchange_name,
+                        pair=pr,
+                        side=sd,
+                        order_type="LIMIT",
+                        status="FILLED",
+                        outcome="ACCEPTED",
+                        order_id=order_id,
+                        client_order_id=client_order_id,
+                        filled_qty=filled,
+                        avg_fill_price=ref_px,
+                        fee_quote=fee_val,
+                        timestamp_ms=int(time.time() * 1000),
+                    )
+                if order_id or client_order_id:
+                    try:
+                        self.cancel_order(pr, order_id=order_id, client_order_id=client_order_id)
+                    except ExchangeAdapterError:
+                        pass
+                    try:
+                        st_res = self.get_order_status(pr, order_id=order_id, client_order_id=client_order_id)
+                        return OrderExecutionResult(
+                            exchange=self.exchange_name,
+                            pair=pr,
+                            side=sd,
+                            order_type="LIMIT",
+                            status=st_res.status,
+                            outcome="ACCEPTED",
+                            order_id=st_res.order_id or order_id,
+                            client_order_id=client_order_id,
+                            filled_qty=st_res.filled_qty,
+                            avg_fill_price=st_res.avg_fill_price if st_res.avg_fill_price > 0 else ref_px,
+                            fee_quote=st_res.fee_quote or fee_val,
+                            timestamp_ms=int(time.time() * 1000),
+                        )
+                    except ExchangeAdapterError as status_exc:
+                        return OrderExecutionResult(
+                            exchange=self.exchange_name,
+                            pair=pr,
+                            side=sd,
+                            order_type="LIMIT",
+                            status="AMBIGUOUS",
+                            outcome="AMBIGUOUS",
+                            order_id=order_id,
+                            client_order_id=client_order_id,
+                            filled_qty=filled,
+                            avg_fill_price=ref_px,
+                            fee_quote=fee_val,
+                            message=str(status_exc),
+                            timestamp_ms=int(time.time() * 1000),
+                        )
             return OrderExecutionResult(
                 exchange=self.exchange_name,
                 pair=pr,
@@ -696,7 +770,7 @@ class IndodaxAdapter(ExchangeAdapter):
                 order_id=order_id,
                 client_order_id=client_order_id,
                 filled_qty=filled,
-                avg_fill_price=float(price_d if price_d is not None else (price or 0.0)),
+                avg_fill_price=ref_px,
                 fee_quote=fee_val,
                 timestamp_ms=int(time.time() * 1000),
             )
@@ -732,7 +806,7 @@ class IndodaxAdapter(ExchangeAdapter):
         if order_id:
             params["order_id"] = str(order_id)
         elif client_order_id:
-            params["client_order_id"] = client_order_id[:32]
+            params["client_order_id"] = _safe_client_id(client_order_id, 32)
         else:
             raise ValueError("order_id atau client_order_id wajib diisi.")
         ret = self._private_post("getOrder", params, retry_on_error=True)
@@ -804,7 +878,7 @@ class IndodaxAdapter(ExchangeAdapter):
         pr = pair.strip().upper()
         params: Dict[str, Any] = {"pair": self._symbol(pr), "order_id": order_id}
         if client_order_id and not order_id:
-            params["client_order_id"] = client_order_id[:32]
+            params["client_order_id"] = _safe_client_id(client_order_id, 32)
         self._private_post("cancelOrder", params, retry_on_error=False)
         return OrderExecutionResult(
             exchange=self.exchange_name,
@@ -891,6 +965,7 @@ class BinanceAdapter(ExchangeAdapter):
         price: Optional[float],
         client_order_id: str,
         post_only: bool = False,
+        time_in_force: Optional[str] = None,
     ) -> OrderExecutionResult:
         rejected_res, qty_d, price_d = _preflight_spot_order(
             self.exchange_name, pair, side, order_type, quantity, price, client_order_id
@@ -899,6 +974,7 @@ class BinanceAdapter(ExchangeAdapter):
             return rejected_res
 
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        tif = (time_in_force or "GTC").strip().upper()
         base, quote = pr.split("/", 1)
         params: Dict[str, Any] = {
             "symbol": self._symbol(pr),
@@ -912,7 +988,7 @@ class BinanceAdapter(ExchangeAdapter):
                 raise ValueError("Harga LIMIT wajib > 0.")
             params["price"] = str(price_d)
             if not post_only:
-                params["timeInForce"] = "GTC"
+                params["timeInForce"] = tif
         try:
             data = self._signed_request("POST", "/api/v3/order", params, retry_on_error=False)
             executed = float((data or {}).get("executedQty") or 0.0)
@@ -1010,6 +1086,9 @@ class BinanceAdapter(ExchangeAdapter):
         elif client_order_id:
             params["origClientOrderId"] = client_order_id[:36]
         data = self._signed_request("DELETE", "/api/v3/order", params, retry_on_error=False)
+        executed = float((data or {}).get("executedQty") or 0.0)
+        cumm = float((data or {}).get("cummulativeQuoteQty") or 0.0)
+        avg_px = (cumm / executed) if (executed > 0 and cumm > 0) else float((data or {}).get("price") or 0.0)
         return OrderExecutionResult(
             exchange=self.exchange_name,
             pair=pr,
@@ -1019,6 +1098,8 @@ class BinanceAdapter(ExchangeAdapter):
             outcome="ACCEPTED",
             order_id=str((data or {}).get("orderId") or order_id),
             client_order_id=str((data or {}).get("clientOrderId") or client_order_id),
+            filled_qty=executed,
+            avg_fill_price=avg_px,
             timestamp_ms=int(time.time() * 1000),
         )
 
@@ -1165,6 +1246,7 @@ class HtxAdapter(ExchangeAdapter):
         price: Optional[float],
         client_order_id: str,
         post_only: bool = False,
+        time_in_force: Optional[str] = None,
     ) -> OrderExecutionResult:
         rejected_res, qty_d, price_d = _preflight_spot_order(
             self.exchange_name, pair, side, order_type, quantity, price, client_order_id
@@ -1173,16 +1255,27 @@ class HtxAdapter(ExchangeAdapter):
             return rejected_res
 
         pr, sd, ot = _validate_spot_order_args(pair, side, order_type, quantity, client_order_id)
+        tif = (time_in_force or "").strip().upper()
         acc_id = self._resolve_spot_account_id()
-        htx_type = f"{sd.lower()}-{'limit-maker' if (ot == 'LIMIT' and post_only) else ot.lower()}"
+        if ot == "LIMIT" and post_only:
+            htx_suffix = "limit-maker"
+        elif ot == "LIMIT" and tif == "IOC":
+            htx_suffix = "ioc"
+        else:
+            htx_suffix = ot.lower()
+        htx_type = f"{sd.lower()}-{htx_suffix}"
         body: Dict[str, Any] = {
             "account-id": acc_id,
             "symbol": self._symbol(pr),
             "type": htx_type,
             "amount": str(qty_d),
-            "client-order-id": client_order_id[:64],
+            "client-order-id": _safe_client_id(client_order_id, 64),
             "source": "spot-api",
         }
+        if sd == "BUY" and ot == "MARKET":
+            if price_d is None or price_d <= Decimal("0"):
+                raise ValueError("Harga acuan wajib untuk beli pasar HTX.")
+            body["amount"] = str((qty_d * price_d).quantize(Decimal("0.01"), rounding=ROUND_DOWN))
         if ot == "LIMIT":
             if price_d is None or price_d <= Decimal("0"):
                 raise ValueError("Harga LIMIT wajib > 0.")
@@ -1231,15 +1324,15 @@ class HtxAdapter(ExchangeAdapter):
 
     def get_order_status(self, pair: str, order_id: str = "", client_order_id: str = "") -> OrderExecutionResult:
         pr = pair.strip().upper()
-        if client_order_id:
+        if order_id:
+            data = self._signed_request("GET", f"/v1/order/orders/{order_id}", retry_on_error=True) or {}
+        elif client_order_id:
             data = self._signed_request(
                 "GET",
                 "/v1/order/orders/getClientOrder",
-                query_params={"clientOrderId": client_order_id[:64]},
+                query_params={"clientOrderId": _safe_client_id(client_order_id, 64)},
                 retry_on_error=True,
             ) or {}
-        elif order_id:
-            data = self._signed_request("GET", f"/v1/order/orders/{order_id}", retry_on_error=True) or {}
         else:
             raise ValueError("order_id atau client_order_id wajib diisi.")
         state_l = str(data.get("state") or "").lower()
