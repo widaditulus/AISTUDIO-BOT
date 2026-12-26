@@ -78,6 +78,7 @@ import com.example.ui.components.PnlDetailAndChartCard
 import com.example.ui.components.RealtimePortfolioCard
 import com.example.ui.components.UiDensityMode
 import com.example.ui.components.UiPreferences
+import com.example.ui.components.VpsStatusFormatter
 import com.example.ui.screens.bot.ActivePairsRunningCard
 import com.example.ui.screens.bot.BotAssetSelectorBottomSheet
 import com.example.ui.screens.bot.BotDeepLinkTarget
@@ -524,10 +525,6 @@ fun BotTradingScreen(
             vpsTestStatus = uiState.vpsTestResult.status,
           )
           val runtimeModeNormalized = uiState.vpsRuntimeMode.trim().lowercase()
-          val vpsRuntimeLabel = HeaderBadgePolicy.vpsRuntimeModeDisplayLabel(
-            vpsRuntimeMode = uiState.vpsRuntimeMode,
-            isVpsConnected = isVpsConnected,
-          )
           val isBlocked = runtimeModeNormalized == "live_blocked_no_credentials"
           val isLiveFull = runtimeModeNormalized == "live_full"
           val bannerAccent = when {
@@ -536,79 +533,98 @@ fun BotTradingScreen(
             runtimeModeNormalized == "paper_full" -> Ema21Cyan
             else -> AmberSignal
           }
-          val statusSubtitle = when {
-            !isVpsConnected ->
-              uiState.vpsConnectionError?.takeIf { it.isNotBlank() }
-                ?: "Koneksi VPS terputus. Cek URL/token di Pengaturan."
-            isBlocked ->
-              uiState.vpsRuntimeModeReason.takeIf { it.isNotBlank() }
-                ?: "Eksekusi Live VPS diblokir: kredensial API bursa di server belum lengkap."
-            uiState.vpsPendingOrdersCount > 0 ->
-              "Pending order: ${uiState.vpsPendingOrdersCount}"
-            uiState.vpsLastContextMessage.isNotBlank() ->
-              uiState.vpsLastContextMessage
-            else -> null
-          }
-          Row(
+          val bannerStatus = VpsStatusFormatter.formatBanner(
+            vpsRuntimeMode = uiState.vpsRuntimeMode,
+            isVpsConnected = isVpsConnected,
+            isBlocked = isBlocked,
+            vpsConnectionError = uiState.vpsConnectionError,
+            vpsRuntimeModeReason = uiState.vpsRuntimeModeReason,
+            vpsPendingOrdersCount = uiState.vpsPendingOrdersCount,
+            vpsLastContextMessage = uiState.vpsLastContextMessage,
+            activePairFallback = botMonitorPair,
+            isBotRunning = botState.isRunning,
+          )
+          Column(
             modifier = Modifier
               .fillMaxWidth()
               .clip(RoundedCornerShape(10.dp))
               .background(CardSurface)
               .border(BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f)), RoundedCornerShape(10.dp))
-              .padding(horizontal = 10.dp, vertical = 6.dp)
+              .padding(horizontal = 12.dp, vertical = 8.dp)
               .testTag("vps_bot_runtime_banner"),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
           ) {
-            Column(
-              modifier = Modifier.weight(1f),
-              verticalArrangement = Arrangement.spacedBy(2.dp),
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Text(
-                text = "VPS 24/7 · $vpsRuntimeLabel",
-                style = MaterialTheme.typography.labelMedium.copy(
-                  fontWeight = FontWeight.Bold,
-                  fontSize = 11.5.sp,
-                ),
-                color = bannerAccent,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-              if (!statusSubtitle.isNullOrBlank()) {
-                Text(
-                  text = statusSubtitle,
-                  style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
-                  color = if (!isVpsConnected || isBlocked) BearishRose else TextSecondary,
-                  maxLines = 2,
-                  overflow = TextOverflow.Ellipsis,
-                )
-              }
-            }
-            if (botState.isRunning) {
-              OutlinedButton(
-                onClick = onEmergencyStopVps,
-                modifier = Modifier
-                  .heightIn(min = 48.dp)
-                  .testTag("emergency_stop_vps_button"),
-                shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, BearishRose.copy(alpha = 0.7f)),
-                colors = ButtonDefaults.outlinedButtonColors(
-                  containerColor = BearishRose.copy(alpha = 0.14f),
-                  contentColor = BearishRose,
-                ),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+              Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
               ) {
                 Text(
-                  text = "Hentikan Darurat VPS",
-                  style = MaterialTheme.typography.labelSmall.copy(
+                  text = bannerStatus.title,
+                  style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                   ),
+                  color = bannerAccent,
                   maxLines = 1,
-                  softWrap = false,
+                  overflow = TextOverflow.Ellipsis,
                 )
+                if (!bannerStatus.pairSubtitle.isNullOrBlank()) {
+                  Text(
+                    text = bannerStatus.pairSubtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                      fontWeight = FontWeight.SemiBold,
+                      fontSize = 11.sp,
+                    ),
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+              }
+              if (botState.isRunning) {
+                OutlinedButton(
+                  onClick = onEmergencyStopVps,
+                  modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("emergency_stop_vps_button"),
+                  shape = RoundedCornerShape(8.dp),
+                  border = BorderStroke(1.dp, BearishRose.copy(alpha = 0.7f)),
+                  colors = ButtonDefaults.outlinedButtonColors(
+                    containerColor = BearishRose.copy(alpha = 0.14f),
+                    contentColor = BearishRose,
+                  ),
+                  contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                  Text(
+                    text = "Hentikan Darurat VPS",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                      fontWeight = FontWeight.Bold,
+                      fontSize = 11.sp,
+                    ),
+                    maxLines = 1,
+                    softWrap = false,
+                  )
+                }
               }
             }
+            Text(
+              text = "Status: ${bannerStatus.statusText}",
+              modifier = Modifier
+                .fillMaxWidth()
+                .testTag("vps_runtime_status_text"),
+              style = MaterialTheme.typography.bodySmall.copy(
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+              ),
+              color = if (!isVpsConnected || isBlocked) BearishRose else TextSecondary,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
           }
         }
         BotSubTabSegmentedBar(
