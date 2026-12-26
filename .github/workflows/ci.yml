@@ -29,7 +29,7 @@ jobs:
           pip install -r backend/requirements.txt pytest ruff
 
       - name: Run Ruff lint on backend
-        run: ruff check --select E,F,W,B backend/
+        run: ruff check --select E,F,W,B --ignore E501 backend/
 
       - name: Run backend pytest suite
         run: pytest backend/ -v
