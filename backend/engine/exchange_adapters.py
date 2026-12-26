@@ -47,6 +47,10 @@ _SECRET_PATTERN = re.compile(
     r"(?i)(api[_-]?key|api[_-]?secret|secret|signature|sign|x-api-token|x-mbx-apikey|accesskeyid|token|key)"
     r"([\"']?\s*[:=]\s*[\"']?)([^\s,\"'&}]+)"
 )
+_PG_URL_SECRET_PATTERN = re.compile(
+    r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)",
+    re.IGNORECASE,
+)
 
 
 def is_live_vps_execution_enabled() -> bool:
@@ -61,7 +65,7 @@ def get_exchange_credentials_from_env(exchange: str) -> Tuple[str, str]:
 
 
 def redact_secrets(text: str, extra_secrets: Optional[List[str]] = None) -> str:
-    """Scrubs sensitive credentials/tokens/signatures from error messages and logs."""
+    """Scrubs sensitive credentials/tokens/signatures/database URLs from error messages and logs."""
     out = str(text or "")
     candidates: List[str] = []
     if extra_secrets:
@@ -75,9 +79,19 @@ def redact_secrets(text: str, extra_secrets: Optional[List[str]] = None) -> str:
     api_tok = os.environ.get("QUANTUM_API_TOKEN", "").strip()
     if api_tok and len(api_tok) >= 4:
         candidates.append(api_tok)
+    db_url = os.environ.get("DATABASE_URL", "").strip()
+    if db_url and len(db_url) >= 4:
+        candidates.append(db_url)
+        try:
+            parsed_db = urllib_parse.urlsplit(db_url)
+            if parsed_db.password and len(parsed_db.password) >= 4:
+                candidates.append(parsed_db.password)
+        except Exception:  # noqa: BLE001
+            pass
     for secret in sorted(set(candidates), key=len, reverse=True):
         out = out.replace(secret, "[REDACTED]")
     out = _SECRET_PATTERN.sub(r"\1\2[REDACTED]", out)
+    out = _PG_URL_SECRET_PATTERN.sub(r"\1[REDACTED]\3", out)
     return out
 
 
